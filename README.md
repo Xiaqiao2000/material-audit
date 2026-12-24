@@ -1,196 +1,143 @@
+<div align="center">
+
 # AI 材料自动审核工具
 
-域账号模式下，团队共用合同、验收材料、规则、模型和报告。成员用自己的域账号登录，上传、审核、复审和配置变更记录实际操作人。报告引文定位到送审时的解析版本。本地账号模式继续使用个人工作区。
+**面向工程与运维交付材料的全链路智能审核平台**
 
-## 执行审核与运行日志（2026-12-22 本地源码）
+[![Go](https://img.shields.io/badge/Go-1.24+-00ADD8?style=flat-square&logo=go&logoColor=white)](backend-go/go.mod)
+[![Vue](https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)](frontend/package.json)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white)](frontend/package.json)
+[![Python](https://img.shields.io/badge/Python-3.9+-3776AB?style=flat-square&logo=python&logoColor=white)](parser-py/requirements.txt)
+[![MySQL](https://img.shields.io/badge/MySQL-8.0.32+-4479A1?style=flat-square&logo=mysql&logoColor=white)](docs/schema.sql)
 
-执行审核时先上传或选择验收材料。合同和项目按需添加。规则自动匹配，点击「查看与调整」再改版本和自选项。新材料按规则核对签章。历史快照及原单补件继续沿用原审核阶段。首次选择正式项目时默认勾选「审核完成后自动送审」，提交前可取消勾选。不选项目只生成自检报告。
+</div>
 
-**分批审核与自选规则**
+---
 
-- 每次可从资料库挑几份材料。独立批次各出一份报告，结果不会自动合并。需要对照合同、巡检台账和服务总结时，请把相关原件放进同一批。
-- 新批次自动执行当前通用必审。专项只执行本次勾选的点，包括规则库里标为强制的专项。匹配标签、添加专项、选版本都不会自动勾选。通用必审为 4 条、专项有 30 条时，选 3 条专项共核对 7 条，清空后只核对 4 条。通用规则数量以当前发布版为准。
-- 打开「查看与调整 → 自选规则」，按组、名称、编号、分类或标准查找。可跨组勾选、只看已选、全选或取消当前筛选结果。「清空自选」作用于全部组。「浏览其他专项」可选未匹配的专项。标签未覆盖时须选用有效版本或确认继续。
-- 同批增减材料会保留有效勾选和手动选择的版本。换版后重新勾选该组。历史复审和补件会带入原报告中仍有效的已执行专项和通用自选，所以旧报告可能带入整组。只核对部分文件时，先清空再选择本批需要的项目。
-- 页面统计的是基础规则。所选项目与合同修订匹配时，已确认的适用合同要求另行合并，可能增加核验项。勾选不会修改规则库、已发布版本或原报告。核对步骤见[自选规则验收记录](docs/自选规则验收-20261221.md)。
+## ✨ 核心特性
 
-**审核完成后查看用了哪些规则**
+- **多格式无损解析**：支持 DOCX / DOC / XLSX / XLS / PPTX / PPT / PDF / 图片及嵌套 ZIP 归档，精确保留页码、段落、表格行列坐标与合并单元格语义，支持扫描件 OCR / 视觉模型识读与复选框（`☑` / `☐`）检测。
+- **规则体系与合同关联**：内置通用必审基线（材料齐备、时间链、跨材料矛盾、合同范围），支持专项规则版本管理、审核阶段区分（送签前 / 签章版）与合同条款自动抽取关联。
+- **分批原文核验与防幻觉校验**：全量原文分批逐组核验，强制结构化回执与原文偏移校验，绝不截断原文或静默放行未核完批次；支持异常断点续核与单点局部重跑。
+- **跨材料交叉筛查**：本地自动完成交付物两两比对、同模板文件族对齐、疑似改名重交识别、巡检时钟倒挂检测及评分表算术自动复算。
+- **完整审批与团队协作**：支持个人空间（本地账号）与共享工作区（AD / LDAPS 域账号），涵盖资料库、文档中心、自检报告、正式送审、退回补件与回收站安全清理。
+- **单二进制轻量化部署**：Go 单进程内嵌前端静态产物，Python 解析器按需子进程调用，提供麒麟 V10 / Linux 离线打包与部署脚本。
 
-打开审核报告，在「本次审核规则」按编号、名称或判定标准搜索。通用、专项和项目合同分别列出。点「查看标准」核对当次标准和版本，点「定位明细」查看结论与原文引证。局部重跑可切换完整视图，区分重跑和沿用的结果。老报告缺少快照时仅显示能确认的记录。
+---
 
-新版报告的「证据索引与同类材料对照」可查看各条规则核对的原片、相关片段、冲突、待核及同类材料差异。仅变更规则的同快照复审可复用通过校验的全文阅读回执，每条规则仍要重新核验和综合。详见[结构化证据与规则追溯](docs/结构化证据与规则追溯-20261221.md)。
+## 🏗️ 系统架构
 
-报告列表和报告详情可将已结束的批量报告移入「回收站」并恢复。排队、运行、待指派、审批中或审批状态不明时不能删除。已有审批历史的报告不能彻底清除。共享区成员仍按现有团队权限管理报告。规则管理可删除允许移除的停用版本，保留旧报告中的规则与引文，原始通用基线受保护。
+```mermaid
+flowchart LR
+    UI["Vue 3 + Element Plus<br/>前端工作台"] -->|REST API| API["Go 后端服务<br/>审核引擎 · 规则 · 审批 · 队列"]
+    API -->|按需子进程| Parser["Python 解析器<br/>Office / PDF / 表格 / 复选框"]
+    API --> DB[("MySQL 8<br/>ma_* 业务与队列表")]
+    API --> Store[("本地原件存储<br/>SHA-256 去重")]
+    API -->|OpenAI 兼容接口| LLM["大语言模型 / 视觉模型网关"]
+```
 
-**全文核验与十组共享审核**
+### 目录结构
 
-新审核默认使用 v6。原文定位与规则判断分开，能明确定位的空框按未勾选记录，是否应勾选由具体规则判断。只补核缺失或无效的回执，技术缺口未补齐不能送审。回退时用新版程序设置 `AUDIT_REVIEW_VERSION=5`，只影响新任务。历史任务沿用各自快照。旧程序不能接手 v6 队列。详见[优化范围、验证和回退](docs/审核引擎优化-20261223.md)。
+```text
+.
+├── backend-go/        # Go 后端服务、分批审核引擎、表格/复选框/审批逻辑与单测
+├── frontend/          # Vue 3 + Vite + TypeScript + Pinia 管理与审阅工作台
+├── parser-py/         # Python 文档解析、旧版 Office 转换、表格网格与复选框识别
+├── scripts/           # 构建脚本、离线打包工具与 Linux / 麒麟 V10 部署手册
+├── tests/             # 全链路合成回归测试与本地模拟模型网关
+└── docs/              # 系统架构、API 契约、解析协议与数据库 Schema
+```
 
-批量材料统一从「开始审核」发起。对已核对版本的 4 条通用和 30 条专项，系统按十个主题共享目录、表格、日期和证据。只执行本次选中的规则及适用的合同要求。每条规则仍有自己的结果和引文。报告中可查看审核组、核验方式和有独立依据的文件结论。没有单独结论的文件不能根据整批结果推断为通过。
+---
 
-全部可读原文先按快照定位。对每条规则逐组检查相关性，保留有关及无法排除的材料。可明确复算的事项在本地核对，语义、冲突及不确定项继续交给模型或人工。巡检模板相同不单独判错。对照报告、维护记录和总结时，按同一场次比较执行时间，另看出具、提交及签署时间。
+## ⚙️ 审核引擎流程
 
-常规评分核对档位、实得、小计、总分和能定位的公式引用。需要核查给分依据时，勾选 R-E03 或按实际选中的合同和规则要求执行。只复算时不显示“已有履约佐证”。详见[十组规则、核验边界与本地对照](docs/十组共享审核-20261222.md)。
+| 阶段 | 核心能力 | 质量与安全约束 |
+|---|---|---|
+| **Stage 0 · 解析与建索引** | 文档分段、表格结构/表头映射、评分表算术复算、复选框核验、合同台账提取 | 原文零截断，扫描页与待核表格显式标记，保留精确位置定位 |
+| **Stage 1 · 分批原文核验** | 按 1–2 份交付件与独立合同窗口分批，多规则打包核验并生成逐组回执 | 严格上下文预算校验，禁止合同与交付混批，支持断点续核 |
+| **Stage 2 · 跨材料筛查** | 全量交付物两两比对、文件族对齐、重复件/孤立件/时钟异常检测 | 纯本地确定性核算（0 模型开销），保留冲突双方原文证据 |
+| **Stage 3 · 分层综合判定** | 汇总分段事实与必留反证原文，生成逐点结论与可点击原文引文 | 任何技术缺口、校验失败或容量超限均拦截为 `incomplete`，不静默通过 |
 
-扫描件提示选项待核时，在执行审核、资料库或新版复核中点「查看并确认」，按物理页对照局部原图。选择「无法辨认」仍会阻止自动送审。旧版只有页数或选项对不上时，点「重新识读疑点」，系统会从原件重算待核页，必要时调用默认视觉模型。已人工确认的页面会跳过，撤销后才能重识该页。详见[操作说明与本地验收](docs/复选框核验-20261221.md)。
+---
 
-新审核中断或部分未完成时，原提交人可在尚未送审的最新报告上点击「继续完成剩余项」。系统沿用原快照和模型，复用校验通过的结果，补审缺失项和依据有变化的项目。可能产生模型费用，续跑不会自动送审。旧报告保留，可从历史记录打开最新结果。评分总数不明时只显示已核项和待核表，表格核验未完成时不能送审。见[续跑、评分与速度对照](docs/续跑与评分核验-20261222.md)。
+## 🚀 快速开始
 
-主动重跑已完成的审核点会重新核对该点。历史初筛仍显示原范围和证据，区间标签不计为逐片回执，原有自检限制保留。
+### 环境要求
 
-分组审核的单次请求放不下全部相关原文时，先按完整原片逐段核对，再用各段事实和关键原文综合。缺少有效回执或最终关键原文仍超限会保留未完成。历史报告提示同组原文未全部附入综合、原片疑点未解释时，请核对相关原件。系统会保留原说明，阻止这类分组报告自动送审。查看[分组核验说明与本机对照](docs/证据分组核验-20261221.md)。新版审核遇到模型 HTTP 402 会停止发送后续批次。核对额度和计费状态后，可从原报告补审。已校验的回执会保留。旧版本续跑维持原策略。
+- **Go** `1.24+`
+- **Node.js** `22+`（含 `npm`）
+- **Python** `3.9+`
+- **MySQL** `8.0.32+` 或 `8.4`（推荐 `utf8mb4` / `utf8mb4_0900_ai_ci`）
 
-生成规则失败时，从「AI 任务」或「合同规则待确认」打开任务，查看「失败与重试明细」并复制排查编号。服务端按天记录请求、任务、解析与模型尝试。查找方法、默认目录和保留策略见[运维手册](scripts/kylin-v10/运维手册.md#按排查编号查运行日志)。旧版程序无法补写历史尝试。旧发布包不包含本次源码变更。
+### 1. 准备 Python 解析环境
 
-[本机验收记录与操作截图](outputs/功能优化-20261218/执行审核与运行日志/验收记录.md) · [两次模拟故障的运行日志](outputs/功能优化-20261218/执行审核与运行日志/运行日志示例.jsonl)
-
-## 2026-12-16 本地功能优化
-
-顶部「AI 任务」可跨页面跟踪本人提交的解析、合同提取、单文档审核、批量审核和复审任务。任务详情显示当前阶段、实际进度、模型等待及重试情况。刷新或网络恢复后可继续查看。总量未知时只显示阶段和活动状态。
-
-「成员管理 → 批量导入与赋权」提供 Excel 模板、独立示例、逐行预览和整批确认。项目经理可在「维保项目」自助登记本人创建且尚未指派的项目。「使用手册」可按角色和问题查找操作，使用脱敏重构的 Elasticsearch 年度维保案例演示从项目登记到签批或退回的流程。
-
-本轮仅更新本地源码。[验收记录与演示界面](docs/功能优化验收-20261216.md)列出了开发版、麒麟适配版的验证范围和现场待验项。
-
-## 麒麟 V10 生产双包
-
-`20261210.1` 精简了登录页说明，并通过迁移 6 移除了两处数据库外键。首装和从 .9 升级均已验证。旧库升级前先停服务并备份，再由 DBA 执行新版 `database/init.sql`。[本版部署手册](outputs/麒麟生产-20261210.1/scripts/kylin-v10/部署手册.md) · [双包校验和与验收记录](outputs/麒麟生产-20261210.1/生产双包验收.md)
-
-`20261209.8` 的主程序、数据库与域登录适配、PC 页面、文档运行时和离线构建脚本保存在[本版源码目录](outputs/生产依赖替换-20261209/)。复建使用[本版构建说明](outputs/生产依赖替换-20261209/scripts/kylin-v10/源码构建.md)，安装使用[双包部署手册](outputs/生产依赖替换-20261209/scripts/kylin-v10/部署手册.md)。
-
-`20261209.9` 生产双包已包含逐页确认空白、撤销及资料列表排版。操作入口在「资料管理 → 更多操作 → 复核空白页」。本版的[麒麟源码](outputs/麒麟本机预览-空白页复核/)、[交付校验和与离线首装记录](outputs/麒麟本机预览-空白页复核/生产双包验收-20261209.9.md)与 .8 分别保存。
-
-## 工程入口
-
-| 位置 | 用途 |
-|---|---|
-| frontend/ | Vue 3 + TypeScript 界面，npm 锁定依赖 |
-| backend-go/ | Go 主服务、任务队列、规则核验、模型网关、报告与存储 |
-| parser-py/ | Python 3.8/3.9 无状态文档解析 CLI |
-| docs/ | REST 与解析契约、架构、MySQL 8 建表 SQL |
-| scripts/ | 内嵌前端构建、离线依赖准备和 Linux systemd 单元 |
-| tests/ | 解析、旧版 Office、受控模型和真实 HTTP 验收 |
-
-## 文档中心
-
-员工登录后从「文档中心」进入两个页面。**维保项目**登记合同期限、服务频次、现场到离场记录、巡检结果与凭证。项目详情可以直接打开该项目的文档。**文档审核**支持上传 DOCX、PDF、TXT、MD，或关联资料库中的文档。每份文档单独设置提示词和所属项目，使用现有文本模型执行后台审核。刷新工作台后可继续查看进度、历史结论和经过原文校验的引述。
-
-两个入口分别为 `/document-center/projects` 和 `/document-center/documents`。工作区及操作人沿用现有登录模式。上传同名文档会创建独立原件，从模块中移除文档会保留资料库原件。该模块使用现有 Go 服务、存储和任务队列。
-
-## 本地开发
-
-准备 MySQL 8.0.32+ 或 8.4 的独立数据库，推荐 utf8mb4、utf8mb4_0900_ai_ci。数据库用户需要在该库建表及读写。首启自动初始化业务表与管理员。开发机使用满足 go.mod 的 Go 工具链、Node 22 和 npm，解析使用 Python 3.8 或 3.9。
-
-```sh
-python3.9 -m venv .venv
+```bash
+python3 -m venv .venv
 .venv/bin/python -m pip install -r parser-py/requirements.txt
+```
+
+### 2. 启动 Go 后端
+
+```bash
+export AUDIT_MYSQL_DSN="audit_user:<password>@tcp(127.0.0.1:3306)/material_audit?charset=utf8mb4"
+export AUDIT_MASTER_KEY="$(openssl rand -hex 32)"      # 32 字节主密钥，请妥善备份
+export AUDIT_ADMIN_PASSWORD="<8-72位初始管理员密码>"   # 首次初始化后可移除
 export AUDIT_PYTHON="$PWD/.venv/bin/python"
 export AUDIT_PARSER="$PWD/parser-py/parser_cli.py"
 export AUDIT_STORAGE="$PWD/audit-storage"
-# 从本机私有配置加载下表的数据库连接、主密钥和首次管理员密码。
-(cd backend-go && go run .)
+
+cd backend-go && go run .
 ```
 
-在另一终端运行 `cd frontend && npm ci && npm run dev`。开发界面使用 5173，Vite 将 /api 转到 127.0.0.1:8080。本地模式由管理员开通账号。登录后默认进入「我的工作台」，可查看个人待办、发起的审核和关联项目。点击「发起审核」即可进入审核表单。没有合同也可提交材料审核，依赖合同的点会标注原因。
+> 后端默认监听 `127.0.0.1:8080`，首次启动会自动执行 `ma_*` 建表迁移并初始化管理员账号。
 
-| 环境变量 | 含义 |
-|---|---|
-| AUDIT_MYSQL_DSN | go-sql-driver/mysql DSN，例如 `audit_user:<password>@tcp(db.internal:3306)/material_audit`。值放在权限 0600 的服务配置中 |
-| AUDIT_MASTER_KEY | 32 字节 AES 密钥的 64 位十六进制表示，部署时随机生成并单独备份。更换前需要迁移已保存的模型凭据 |
-| AUDIT_ADMIN_USER、AUDIT_ADMIN_PASSWORD | 首次初始化账号，用户名默认 admin。密码需要 8 至 72 字节，管理员存在时可移除启动密码 |
-| AUDIT_PYTHON、AUDIT_PARSER、AUDIT_STORAGE | 指向 venv Python、parser_cli.py 和持久原件目录；正式服务使用绝对路径 |
-| AUDIT_LISTEN | 默认 127.0.0.1:8080。团队访问可配置内网监听或反向代理 |
-| AUDIT_ALLOW_HTTP | 域账号模式默认要求 HTTPS。现场仅能使用 HTTP 时设置为 true，允许员工和应急管理员登录及访问后续会话 |
-| AUDIT_TLS_CERT、AUDIT_TLS_KEY | 成对设置即可由 Go 提供 HTTPS，也可在既有受控 TLS 入口后监听本机 HTTP |
-| AUDIT_OCR_URL | 可选内部 OCR 接口，接收 image/png，返回 `{"text":"识别结果"}` |
-| AUDIT_LOCAL_OCR、AUDIT_OCR_LANG、TESSDATA_PREFIX | 扫描页自动检测服务进程 PATH 内的 Tesseract 和所需语言包，默认 chi_sim+eng。应用自带的语言包可用 TESSDATA_PREFIX 指定目录；AUDIT_LOCAL_OCR=0 可关闭本机识读。已配置的账号默认视觉模型和内部 OCR 仍按原顺序优先，识读结果保留页码和来源 |
-| AUDIT_WORKERS、AUDIT_PARSE_TIMEOUT_SEC | 并行后台任务数默认 2，解析超时默认 180 秒。模型内并发另按配置限制 |
-| AUDIT_FILE_MB、AUDIT_UPLOAD_MB、AUDIT_EXPANDED_MB、AUDIT_ZIP_ENTRIES、AUDIT_ZIP_DEPTH | 默认单文件 32 MiB、整请求 160 MiB、嵌套总展开 128 MiB、1000 项、4 层 |
+### 3. 启动前端开发服务
 
-所有成员均可在「模型管理」填写完整推理地址和 API Key，按需填写模型 ID。测试连接后保存，新增或切换网关无需重启。请通过应用服务器的出站网络策略限制可访问的目标，审核材料会发送给所选模型。
-
-同一业务库由一个 Go 主进程消费。运行任务在服务重启后标记中断，排队任务继续。模型调用失败和引文不符可从报告局部重跑。停用用户或重置密码会撤销其会话。模型密钥、会话令牌和带密码的连接串应只保存在私有配置中。
-
-## 域账号登录与共享工作区
-
-麒麟生产离线包在 `$HOME/appdata/aiops/material_audit/shared/service.env` 预填 OPS 的域控配置。以下为从源码部署其他站点时使用的通用示例。员工输入短域账号和域密码，后端使用员工本人的凭据绑定并在指定目录内确认身份。应用只保存本地身份和会话，不保存域密码。
-
-```dotenv
-AUDIT_AUTH_MODE=ad
-LDAP_URL=ldaps://dc.example.invalid:636
-LDAP_BASE_DN=OU=Employees,DC=example,DC=invalid
-LDAP_BIND_FORMAT={username}@example.invalid
-LDAP_START_TLS=false
-LDAP_TLS_ALLOW_LEGACY_SIGNATURES=false
-# 系统未信任域控 CA 时再指定
-# LDAP_CA_FILE=/etc/material-audit/directory-ca.pem
+```bash
+cd frontend
+npm ci
+npm run dev
 ```
 
-- 由域管理员提供证书覆盖的主机名、端口、允许搜索的基准 DN、员工绑定格式和 CA。系统已信任签发 CA 时可省略 `LDAP_CA_FILE`。如果现场提供 StartTLS，使用 `ldap://dc.example.invalid:389` 并设置 `LDAP_START_TLS=true`。服务在证书和主机名校验成功后才提交员工凭据。
-- 现场域控使用 SHA-1 签发的旧证书链时，可在该服务的配置中设置 `LDAP_TLS_ALLOW_LEGACY_SIGNATURES=true`。加载配置后先运行 `audit-server check-directory`，通过后重启审核服务。该开关仅用于 LDAPS / StartTLS 证书链校验，仍要求 TLS 1.2 以上、主机名匹配、证书有效且受信任。开启时服务的 PATH 需能找到 `openssl verify`，兼容校验使用 `LDAP_CA_FILE` 指定的 CA，省略时使用 OpenSSL 的信任库。域控换证后可设回 `false` 并重新预检。
-- 现场没有 Web 证书时，在同一配置文件中加上 `AUDIT_ALLOW_HTTP=true` 并重启服务。浏览器在登录、创建账号和重置密码前获取一次性挑战。用户名以明文字段传送，密码随密文提交，服务端在内存中自动生成密钥。HTTP 上会话令牌和业务材料仍可能被读取，页面脚本或公钥也可能被替换。
-- 使用 HTTPS 时，Go 直接终止 TLS 可配置 `AUDIT_TLS_CERT` 和 `AUDIT_TLS_KEY`。由反向代理终止 TLS 时，将 `AUDIT_TRUSTED_PROXIES` 设为实际代理地址，限制后端监听范围，让代理**覆盖**客户端提供的 `X-Forwarded-Proto` 和 `X-Forwarded-For`。前者反映浏览器连接协议，后者用于来源限流。
-- 所有角色在 `/login` 输入账号和密码。新域账号首次通过目录验证后默认为普通成员。管理员已导入并预授权的账号首次认证后按预设角色生效，姓名和密码由域管理。部署指定的本地应急管理员也使用同一登录框，兼容旧入口 `/admin/login`。其他账号在 AD 模式始终通过目录验证。
-- 管理员可导入 1 至 1000 人的 `.xlsx` 文件，最大 2 MiB。只填写「人员导入」页，账号和角色必填，部门仅供查询，留空保留原值。请勿填写密码。本地模式新增账号需填写姓名，管理员重置密码后方能登录。导入涉及系统管理员权限时必须单独确认。按批次号可在记录管理中查看实际变更。
-- 登录时核对域状态，本地会话每次请求重新检查账号状态。空闲约 2 小时或登录满 24 小时需重新认证。需立即终止访问时在工具内停用成员。多次错误凭据会触发账号或来源地址限流，响应包含 `Retry-After`。
-- 从本地模式切换前，先备份数据库、原件目录和部署主密钥，并等正在处理的个人任务结束。共享空间单独初始化基础规则。旧个人资料留在原空间，按确定的范围另行迁入。已有同名普通本地账号在首次成功域登录时按大小写无关的账号名关联，沿用人员 ID 和启停状态。应急管理员保留独立身份。升级前应核对账号对应关系。
+访问 `http://127.0.0.1:5173`，Vite 会自动将 `/api` 代理至 `127.0.0.1:8080`。登录后可在 **「模型管理」** 中配置任意 OpenAI 兼容模型地址与 API Key（支持在线连通性测试，无需重启服务）。
 
-**现场验收**先用部署账号加载同一份私有配置，运行 `audit-server check-directory` 验证域控连接和 TLS 证书。随后甲、乙从现场配置的登录地址分别登录，用一份测试合同走通“甲上传、乙审核、甲复审”，核对资料、两份报告及操作记录显示的人员。密码只在登录页输入。
+### 常用环境变量
 
-## 项目经理审批
+| 变量 | 说明 | 默认值 |
+|---|---|---|
+| `AUDIT_MYSQL_DSN` | MySQL 连接串（必填） | — |
+| `AUDIT_MASTER_KEY` | 64 位十六进制 AES 主密钥，用于加密模型密钥（必填） | — |
+| `AUDIT_ADMIN_USER` / `AUDIT_ADMIN_PASSWORD` | 首次启动初始化的本地管理员账号与密码 | `admin` / — |
+| `AUDIT_LISTEN` | 服务监听地址 | `127.0.0.1:8080` |
+| `AUDIT_STORAGE` | 原件与运行产物持久化目录 | `./audit-storage` |
+| `AUDIT_WORKERS` | 后台并发审核工作协程数 | `2` |
+| `AUDIT_AUTH_MODE` | 认证模式：`local`（个人空间）或 `ad`（域账号共享工作区） | `local` |
+| `AUDIT_FILE_BATCH` | 是否启用分批审核引擎（`1` 开启 / `0` 回退） | `1` |
+| `AUDIT_LOCAL_OCR` | 扫描件本地 Tesseract OCR 开关（`0` 关闭） | 自动检测 |
 
-普通成员可在正式项目中送审。项目经理在本人创建且尚未指派的项目上可点「登记并由我负责」。已登记但未指派的本人项目可点「由我负责」。共享区按实际创建人判断，文本负责人不授予签批权。管理员可登记项目、指定一位在用项目经理或填写原因后改派。管理员与经理是互斥角色，管理员不能把自己指派为审批经理或直接签批。
+---
 
-批量审核选择正式项目后默认在完成时自动送审，也可仅自检。单文档报告由经办人手动送审。历史报告可按需送审。
+## 🧪 本地测试
 
-经理在审批中心查看当次冻结的报告和原件，对必审项逐项核实、要求整改或提出阶段例外。该项目经理可签批自己的报告。例外放行和续批经其签批即生效，签批意见与台账同时保存。项目经理缺位时保留待办，完成有效指派后重新分配。前次未结例外须核销或续批。未核验项须人工核实并引用本次证据，或退回整改。原始 AI 结论、签批意见及快照分别留存。
+```bash
+# Go 后端单测与竞态检测
+cd backend-go && go test -race ./... && go vet ./...
 
-## 数据库表名
+# 前端类型检查与生产构建
+cd frontend && npm run build
 
-默认数据库名为 `material_audit`。八张正式表为 `ma_users`（账号）、`ma_sessions`（登录会话）、`ma_entities`（业务对象）、`ma_parses`（解析版本）、`ma_operations`（任务记录）、`ma_audits`（审核报告）、`ma_submissions`（提交去重）和 `ma_schema_migrations`（迁移版本）。
+# Python 文档解析与复选框单测
+.venv/bin/python -B tests/test_parser.py
+.venv/bin/python -B tests/test_checkbox_detector.py
+```
 
-升级旧库前备份数据库，停止旧版服务，再启动新版。新版核对迁移记录后，用一条 `RENAME TABLE` 原地改名并登记 v5。改名需要旧表的 ALTER、DROP 权限和新表的 CREATE、INSERT 权限。已配置的按表授权和外部查询需改用新表名。若同时发现新旧审核表，启动会停止，便于 DBA 先核对数据归属。回退到旧程序时配套恢复升级前的数据库备份。[MySQL 表改名说明](https://dev.mysql.com/doc/refman/8.0/en/rename-table.html)
+---
 
-## Linux 裸机离线部署
+## 📚 相关文档
 
-1. 确认现场 CPU、glibc 和 Python 次版本，在匹配的联网 Linux 环境运行 `sh scripts/prepare-wheels.sh python3.9 /tmp/audit-wheels`。脚本下载目标解释器可安装的二进制 wheel，并记录校验值。
-2. 在构建机运行 `sh scripts/build.sh linux amd64 /tmp/audit-server`。ARM64 使用 `arm64`。麒麟现场版使用 `sh scripts/build.sh linux arm64 /tmp/audit-server /material-audit/` 指定共享 Nginx 的网页路径。脚本执行前端生产构建，在临时 Go 包内嵌入本次产物和 SQL，再输出静态二进制。
-3. 将二进制、wheel 目录、parser-py/、scripts/ 送达现场。运行 `sh scripts/install-offline.sh /tmp/audit-server /tmp/audit-wheels python3.9 /opt/material-audit/releases/v1`。安装脚本校验平台与文件摘要，离线建立 venv，验收导入依赖。目标为新版本目录。
-4. 创建受限的 material-audit 服务用户和组，令 /opt/material-audit/current 指向已安装版本。将私有配置写入 /etc/material-audit/service.env，配置文件由 root 持有且权限 0600。安装 scripts/material-audit.service 至系统 systemd 单元目录，执行 `systemctl daemon-reload`、`systemctl enable --now material-audit`。状态接口为 `GET /api/health`。
-5. 本地文件与数据库分别承载原件和报告快照。备份时先暂停服务写入，再备份 MySQL、AUDIT_STORAGE 与单独保管的主密钥。升级前在隔离数据库及独立目录恢复一次并核对历史引文。保留上版二进制及 venv，以便按兼容性回退。
-
-本地源码优先用 msdoc2docx、ppt2pptx 和 xlrd 读取旧 DOC、PPT、XLS，Python 3.8/3.9 的 DOC 可先用 antiword。原读取器失败、不可用或没有取得正文时，尝试用主机 LibreOffice 转换一次，再按 DOCX、PPTX、XLSX 读取。原件不变。服务从 PATH 查找 `libreoffice` 或 `soffice`，也可用 `AUDIT_LIBREOFFICE` 指定可执行文件的绝对路径。详见[旧版 Office 解析](scripts/kylin-v10/运维手册.md#旧版-office-解析)。这项改动尚未包含在 20261218.2 交付包中。
-
-扫描页由 pypdfium2 渲染，视觉模型、内部 OCR、本地 OCR 可按现场条件启用。缺少转换或识读能力时，资料保留原件和具体告警。生产现场按其 Linux 发行版确认 Python 3.8/3.9 补丁支持并复核锁定依赖。
-
-本次源码使用 OpenCV 无界面版和 NumPy 在本地检测扫描件的闭合框与倾斜框。按 `parser-py/requirements.txt` 安装，离线升级需同步更新对应平台和 Python 版本的 wheel 及依赖清单。旧环境完全没有 OpenCV 时保留基础笔画检测，较大角度倾斜框的检出能力会降低。选项清单及正文核对仍然必需。
-
-供应商可直接上传原 ZIP。资料库和审批快照支持查看提取文本、核对证据引文和下载原件。需要查看文件版式时，下载后用本地软件打开。
-
-### 麒麟 V10 aarch64 单服务器生产离线包
-
-版本 `20261209.7` 的[离线包](发布包/material-audit-kylin-v10-aarch64-20261209.7.tar.gz)和 [SHA-256 校验文件](发布包/material-audit-kylin-v10-aarch64-20261209.7.tar.gz.sha256)位于项目的 `发布包/`。包内含 PC 前端、Go 服务、独立 Python 解析环境、旧 DOC/PPT 解析组件与 PDF 页面渲染库，支持普通用户离线安装。DBA 在 MySQL 8.0.32 执行包内 `database/first-install.sql`，完成建库、建表和应用账号授权。`oper` 按[首次部署手册](scripts/kylin-v10/部署手册.md)初始化配置、预检并部署。安装目录固定为 `$HOME/appdata/aiops/material_audit`，应用日志统一写入该目录下的 `logs/service.log`。现有内网 Nginx 使用 `/material-audit/` 入口。8 张表带 `ma_` 前缀，配置模板预填 OPS 的 LDAPS 参数，旧签名兼容默认关闭。
-
-现场运维使用 [oper 运维手册](scripts/kylin-v10/运维手册.md)。修改业务代码和重新构建离线包时使用[源码构建说明](scripts/kylin-v10/源码构建.md)。
-
-一键部署会用包内 CPython 3.11 创建每个版本专属的 `venv`，服务直接调用，无需手工激活。当前麒麟包将扫描页送到工作区的默认内网视觉模型，无法完整识读的页码需人工复核。麒麟 V10 SP2 aarch64 隔离环境已验证普通用户安装、数据库初始化、登录及服务重启。
-
-使用 20261209.1 离线包连接 MySQL 8.0.32 后，已从上传入口导入原 ZIP。19 份文件的中文名、下载原件 SHA-256 和解析结果均通过核对，75 页预览均已渲染。《系统维护2026.doc》预览为 18 页，第 2 页第 11 至 14 项完整可见，之后是“提交声明”。解析文本的“表块 6 第 6 行”与这四项一致。此前 Office 原生打印基准为 76 页，其中部署手册为 7 页。
-
-20261209.6 完整离线包为 42,699,174 字节。在麒麟 V10 aarch64 和 MySQL 8.0.32 隔离环境完成空库首装、升级与服务重启。与 20261209.4 逐段对照，19 份材料的 1,009 段正文和证据定位一致。另用旧 PPT、XLS 样本验证页序、表格和定位。使用模拟视觉网关验证了独立图片、扫描 PDF 和混合 PDF 的完整识读、部分识读和失败处理，并在 Chrome 核对报告中的待复核文件和页码。现场 AD 与内网视觉模型需部署后联调。
-
-20261209.7 已在麒麟 V10 aarch64、MySQL 8.0.32 空库用包内 SQL 和受限 `ma_app` 账号完成首次部署。最终归档通过加密登录、上传解析、下载和退出验证，项目自检连续重跑、历史单文档的原件与正文读取、文档上传和关联项目三项 HTTP 回归通过。
-
-## 验证方式
-
-- 在 `backend-go` 内运行 `go test -run '^TestTenFullScaleOriginalsAndIndependentResults$' -v` 对照十组共享审核与旧协议。该用例使用本机合成材料和模拟模型，同时检查各规则覆盖及双向引文。
-- `cd backend-go && go test -race ./... && go vet ./...` 检查引文偏移、明确合同范围、跨文档证据及并发安全。
-- `.venv/bin/python tests/test_parser.py` 验证嵌套包、Office 顺序与单元格、扫描 PDF、图片和原件留存。安装 LibreOffice 后，`.venv/bin/python tests/test_legacy_office.py` 用真实二进制 DOC/XLS/PPT 验证转换读取。
-- `.venv/bin/python -B tests/test_checkbox_detector.py` 验证纯文字误报、表格真框、旋转、模糊、遮挡和指定页渲染。完整回归需安装上述图像依赖，复现中文字体样本还需对应字体。
-- `python3 tests/gateway_fixture.py` 启动本机测试网关，仅用于核验流程。在独立测试实例的私有环境变量中设置 `AUDIT_TEST_ADMIN_PASSWORD`，再运行 `python3 tests/test_workflow.py`。该命令创建独立测试账号及合成材料，涵盖越权拦截、幂等、取消、逐字引文、复审、回收站与父报告清除。
-- 仅在独立测试服务中设置 `AUDIT_TEST_URL`、`AUDIT_TEST_ADMIN_PASSWORD`、`AUDIT_TEST_GATEWAY` 和 `AUDIT_TEST_LOG_DIR`，在 tests 目录运行 `python3 -B -m unittest -v test_unified_review test_full_review test_strict_review test_table_workflow test_approvals`。网关使用本机 gateway_fixture.py。验证新审核、送审、断点复用、局部重跑及脱敏重试记录。
-- 升级兼容测试 `python3 -B -m unittest -v test_review_upgrade` 另外使用 `AUDIT_UPGRADE_PREVIOUS_BINARY`（合并前程序）、`AUDIT_UPGRADE_PREVIOUS_PARSER`（合并前的 parser_cli.py）、`AUDIT_RESTART_BINARY`（当前程序）和 `AUDIT_UPGRADE_DSN`（独立空测试库）。先生成旧报告，再使用同一批合成数据验证新程序。有 LibreOffice 时还验证旧文档恢复和转换器不可用时保留原解析结果。测试只应使用专用实例和回环网关。
-- 检查域登录、升级和共享工作区时，给 `AUDIT_IDENTITY_TEST_DSN`、`AUDIT_MIGRATION_TEST_DSN`、`AUDIT_WORKSPACE_TEST_DSN` 各配一个独立的空测试库，再运行上述 Go 测试。
-- 在隔离的测试实例上设置 `AUDIT_TEST_URL`（站点根地址，例如 `https://audit.example.invalid`）、`AUDIT_TEST_GATEWAY` 和两组测试凭据 `AUDIT_TEST_AD_USER_A/B`、`AUDIT_TEST_AD_PASSWORD_A/B`，运行 `python3 tests/test_domain_workflow.py` 验证两位员工共享合同、审核、复审和操作归属。
-- 业务模型的判断质量需使用现场网关和经授权的代表性材料抽检。受控网关用于检验接口、任务和证据链。
-
+- [系统架构与数据边界](docs/architecture.md)
+- [REST API 契约文档](docs/api-contract.md)
+- [文档解析器输入输出协议](docs/parser-protocol.md)
+- [MySQL 表结构定义](docs/schema.sql)
+- [Linux / 麒麟 V10 离线部署手册](scripts/kylin-v10/部署手册.md)
