@@ -1,0 +1,56 @@
+#!/bin/bash
+set -eu
+umask 077
+script=$(readlink -f -- "$0")
+release=$(cd -- "$(dirname -- "$script")/.." && pwd -P)
+prefix=$(cd -- "$release/../.." && pwd -P)
+source "$release/deploy/lib.sh"
+[[ -f "$prefix/.material-audit" && -O "$prefix" ]] || { fail '请以安装目录所属用户运行 auditctl'; exit 1; }
+case "${1:-}" in
+    run)
+        prepare_logs
+        exec >>"$prefix/logs/service.log" 2>&1
+        check_restore_required
+        load_config "$release"
+        # Scan pages use the workspace's configured vision model in this distribution.
+        export AUDIT_LOCAL_OCR=0
+        unset AUDIT_OCR_URL
+        [[ -x "$AUDIT_PYTHON" && -x "$VIRTUAL_ENV/bin/python" ]] ||
+            { fail '当前版本的解析器虚拟环境不完整，请重新执行 deploy'; exit 1; }
+        exec 8>"$prefix/shared/instance.lock"
+        flock -n 8 || { fail '此安装目录已运行服务'; exit 1; }
+        cd "$release"
+        identity=$(proc_identity "$$")
+        AUDIT_HEALTH_INSTANCE=$(openssl rand -hex 24)
+        [[ "$AUDIT_HEALTH_INSTANCE" =~ ^[0-9a-f]{48}$ ]] || { fail '生成启动实例标识失败'; exit 1; }
+        export AUDIT_HEALTH_INSTANCE
+        pid_file=$(mktemp -- "$prefix/shared/.server.pid.XXXXXXXX")
+        trap 'rm -f -- "$pid_file"' EXIT
+        printf '%s %s %s\n' "$$" "$identity" "$AUDIT_HEALTH_INSTANCE" > "$pid_file"
+        mv -fT -- "$pid_file" "$prefix/shared/server.pid"
+        trap - EXIT
+        exec "$release/app/audit-server"
+        ;;
+    start|stop|restart|status|check-directory)
+        exec 9>"$prefix/.install.lock"
+        flock -x 9
+        release=$(readlink -f -- "$prefix/current")
+        case "$1" in
+            stop) stop_service ;;
+            status)
+                if pid=$(live_pid) || { unit_registered && systemctl is-active --quiet material-audit.service; }; then
+                    load_config "$release"
+                    wait_healthy "${pid:-}"
+                    pid=$(live_pid)
+                    printf '服务正常，PID %s，版本 %s\n' "$pid" "$(< "$release/VERSION")"
+                else
+                    printf '服务未运行\n'
+                    exit 3
+                fi ;;
+            check-directory) load_config "$release"; exec "$release/app/audit-server" check-directory ;;
+            start) load_config "$release"; start_service ;;
+            restart) load_config "$release"; stop_service; start_service ;;
+        esac
+        ;;
+    *) printf '用法：auditctl {start|stop|restart|status|check-directory}\n' >&2; exit 2 ;;
+esac

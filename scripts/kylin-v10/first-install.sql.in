@@ -1,0 +1,42 @@
+-- AI 材料自动审核工具 · MySQL 8.0.32 全新专库
+-- 在副本中将 APP_SOURCE_IP 全部替换为数据库看到的应用机 IP，然后在同一连接执行整份脚本，遇错停止。
+-- 默认运行账号 ma_app。新账号的随机密码在 CREATE USER 的结果中返回，已有同名同来源账号沿用原密码。
+
+-- @CREATE_DATABASE@
+USE material_audit;
+
+CREATE TEMPORARY TABLE _ma_first_install_source (
+  ip VARCHAR(45) NOT NULL CHECK (INET6_ATON(ip) IS NOT NULL)
+);
+INSERT INTO _ma_first_install_source VALUES ('APP_SOURCE_IP');
+DROP TEMPORARY TABLE _ma_first_install_source;
+
+-- @INIT_TABLES@
+
+-- MySQL 即便跳过已有账号也可能返回随机口令，先检查精确的 user/host 再决定是否建账号。
+SELECT EXISTS(SELECT 1 FROM mysql.user WHERE User = 'ma_app' AND Host = 'APP_SOURCE_IP')
+  INTO @ma_existing_account;
+SET @ma_account_sql = IF(@ma_existing_account,
+  'SELECT ''账号已存在，请使用原密码'' AS account_status',
+  'CREATE USER ''ma_app''@''APP_SOURCE_IP'' IDENTIFIED BY RANDOM PASSWORD');
+PREPARE ma_create_app_account FROM @ma_account_sql;
+EXECUTE ma_create_app_account;
+DEALLOCATE PREPARE ma_create_app_account;
+GRANT SELECT, CREATE ON material_audit.ma_schema_migrations TO 'ma_app'@'APP_SOURCE_IP';
+GRANT SELECT, INSERT, UPDATE, DELETE ON material_audit.ma_users TO 'ma_app'@'APP_SOURCE_IP';
+GRANT SELECT, INSERT, UPDATE, DELETE ON material_audit.ma_sessions TO 'ma_app'@'APP_SOURCE_IP';
+GRANT SELECT, INSERT, UPDATE, DELETE ON material_audit.ma_entities TO 'ma_app'@'APP_SOURCE_IP';
+GRANT SELECT, INSERT, UPDATE, DELETE ON material_audit.ma_parses TO 'ma_app'@'APP_SOURCE_IP';
+GRANT SELECT, INSERT, UPDATE, DELETE ON material_audit.ma_operations TO 'ma_app'@'APP_SOURCE_IP';
+GRANT SELECT, INSERT, UPDATE, DELETE ON material_audit.ma_audits TO 'ma_app'@'APP_SOURCE_IP';
+GRANT SELECT, INSERT, UPDATE, DELETE ON material_audit.ma_submissions TO 'ma_app'@'APP_SOURCE_IP';
+
+SELECT DATABASE() AS db_name,
+       (SELECT COUNT(*) FROM information_schema.tables
+         WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'
+           AND table_name IN ('ma_schema_migrations','ma_users','ma_sessions','ma_entities',
+                              'ma_parses','ma_operations','ma_audits','ma_submissions')) AS audit_tables,
+       (SELECT GROUP_CONCAT(version ORDER BY version) FROM ma_schema_migrations) AS migrations,
+       (SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS
+WHERE CONSTRAINT_SCHEMA=DATABASE() AND TABLE_NAME IN ('ma_schema_migrations','ma_users','ma_sessions','ma_entities',
+  'ma_parses','ma_operations','ma_audits','ma_submissions')) AS foreign_keys;

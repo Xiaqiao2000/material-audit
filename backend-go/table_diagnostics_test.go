@@ -1,0 +1,836 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestTableMappingValidationCodesAndSanitization(t *testing.T) {
+	const sentinel = "private-secret-cell"
+
+	baseTable := sampleGrid(t,
+		[]string{"序号", "指标", "实得", "上限"},
+		[]string{"1", "巡检 " + sentinel + "（10分）", "8", "10"},
+		[]string{"2", "培训 " + sentinel + "（10分）", "10", "10"},
+		[]string{"", "合计", "18", ""},
+	)
+	symbolTable := sampleGrid(t,
+		[]string{"项目", "状态（○到场，√远程）" + sentinel},
+		[]string{"一 " + sentinel, "○"},
+		[]string{"二 " + sentinel, "√"},
+	)
+	contractTable := sampleGrid(t,
+		[]string{"指标", "分值", "实得"},
+		[]string{"条款 " + sentinel, "10", "10"},
+	)
+	contractTable.contract = true
+
+	weightedTable := sampleGrid(t,
+		[]string{"指标", "权重", "上限", "实得"},
+		[]string{"甲 " + sentinel, "40%", "10", "8"},
+		[]string{"乙 " + sentinel, "40%", "10", "9"},
+	)
+	subtotalTable := sampleGrid(t,
+		[]string{"分组", "指标", "上限", "实得", "小计"},
+		[]string{"一", "甲 " + sentinel, "10", "8", "8"},
+		[]string{"二", "乙 " + sentinel, "10", "9", ""},
+	)
+	levelsTable := sampleGrid(t,
+		[]string{"指标", "优", "良", "实得", "扣分"},
+		[]string{"甲 " + sentinel, "10", "8", "8", "非数字"},
+	)
+	badScoreTable := sampleGrid(t,
+		[]string{"指标", "上限", "实得"},
+		[]string{"甲 " + sentinel, "10", "10分"},
+		[]string{"乙 " + sentinel, "-5", "3"},
+		[]string{"丙 " + sentinel, "10", ""},
+	)
+
+	// Long table for window checks
+	longLines := [][]string{{"指标", "实得", "上限"}}
+	for i := 0; i < 40; i++ {
+		longLines = append(longLines, []string{"项" + sentinel + strings.Repeat("文", 40), "2", "2"})
+	}
+	longLines = append(longLines, []string{"合计", "80", ""})
+	longTable := sampleGrid(t, longLines...)
+	win1 := &tableWindow{rows: longTable.rows[:15]}
+	win2 := &tableWindow{context: longTable.rows[:1], rows: longTable.rows[15:]}
+
+	validGroup := M{"item": 2, "actual": 3, "limit": 4, "rows": []int{2, 3}}
+	validScoreReply := func(overrides M) M {
+		base := M{
+			"kind": "score", "headers": []int{1}, "reason": "按表头定位",
+			"calculation": "sum", "total": []int{4, 3}, "groups": []M{validGroup},
+			"other_numeric_columns": []int{1},
+		}
+		return merge(base, overrides)
+	}
+
+	s := &Server{runtime: newRuntimeLog(t.TempDir())}
+	act := &modelActivity{capture: true}
+	ctx := context.WithValue(
+		withTrace(context.Background(), traceInfo{request: uid(), operation: uid(), kind: "audit", stage: "table_mapping"}),
+		modelActivityKey{}, act,
+	)
+
+	cases := []struct {
+		name       string
+		trigger    func() error
+		wantReason string
+		wantCode   string
+	}{
+		// Stream / Strict JSON & batch
+		{"stream_json_invalid", func() error { _, err := streamObject("not-json " + sentinel); return err }, "result_json", "stream_json_invalid"},
+		{"strict_json_invalid", func() error { _, err := strictObject("null"); return err }, "result_json", "strict_json_invalid"},
+		{"strict_json_duplicate_key", func() error { _, err := strictObject(`{"a":1,"a":2}`); return err }, "duplicate", "strict_json_duplicate_key"},
+
+		// Split 5-in-1 (table_grid.go:244-246)
+		{"table_schema_type", func() error { _, err := baseTable.mapping(validScoreReply(M{"headers": []string{"1"}})); return err }, "validation_failed", "table_schema_type"},
+		{"table_reason_empty", func() error { _, err := baseTable.mapping(validScoreReply(M{"reason": "   "})); return err }, "validation_failed", "table_reason_empty"},
+		{"table_reason_too_long", func() error {
+			_, err := baseTable.mapping(validScoreReply(M{"reason": strings.Repeat("甲", 401)}))
+			return err
+		}, "validation_failed", "table_reason_too_long"},
+		{"table_headers_missing", func() error {
+			r := validScoreReply(nil)
+			delete(r, "headers")
+			_, err := baseTable.mapping(r)
+			return err
+		}, "validation_failed", "table_headers_missing"},
+		{"table_kind_invalid", func() error { _, err := baseTable.mapping(validScoreReply(M{"kind": "summary"})); return err }, "validation_failed", "table_kind_invalid"},
+
+		// Previously misclassified as "duplicate" #1
+		{"table_header_row_invalid_oob", func() error { _, err := baseTable.mapping(validScoreReply(M{"headers": []int{99}})); return err }, "validation_failed", "table_header_row_invalid"},
+		{"table_header_row_invalid_order", func() error { _, err := baseTable.mapping(validScoreReply(M{"headers": []int{2, 1}})); return err }, "validation_failed", "table_header_row_invalid"},
+
+		// Split 4-in-1 (table_grid.go:256-257)
+		{"table_score_headers_empty", func() error { _, err := baseTable.mapping(validScoreReply(M{"headers": []int{}})); return err }, "validation_failed", "table_score_headers_empty"},
+		{"table_score_groups_empty", func() error { _, err := baseTable.mapping(validScoreReply(M{"groups": []M{}})); return err }, "validation_failed", "table_score_groups_empty"},
+		{"table_score_total_missing", func() error { _, err := baseTable.mapping(validScoreReply(M{"total": nil})); return err }, "validation_failed", "table_score_total_missing"},
+		{"table_score_calc_invalid", func() error { _, err := baseTable.mapping(validScoreReply(M{"calculation": "avg"})); return err }, "validation_failed", "table_score_calc_invalid"},
+		{"table_total_anchor_invalid", func() error { _, err := baseTable.mapping(validScoreReply(M{"total": []int{4, 1}})); return err }, "validation_failed", "table_total_anchor_invalid"},
+		{"table_nonscore_has_score_fields", func() error {
+			_, err := baseTable.mapping(M{"kind": "ledger", "headers": []int{1}, "reason": "台账", "total": []int{4, 3}, "other_numeric_columns": []int{1, 3, 4}})
+			return err
+		}, "validation_failed", "table_nonscore_has_score_fields"},
+
+		// Account numeric columns (previously misclassified as "duplicate" #2 + unmapped)
+		{"table_aux_numeric_col_invalid", func() error {
+			_, err := baseTable.mapping(validScoreReply(M{"other_numeric_columns": []int{2}}))
+			return err
+		}, "validation_failed", "table_aux_numeric_col_invalid"},
+		{"table_unmapped_numeric_cols", func() error {
+			_, err := baseTable.mapping(validScoreReply(M{"other_numeric_columns": []int{}}))
+			return err
+		}, "validation_failed", "table_unmapped_numeric_cols"},
+
+		// Symbols (previously misclassified as "duplicate" #3)
+		{"table_legend_count_mismatch", func() error {
+			_, err := symbolTable.mapping(M{"kind": "checklist", "headers": []int{1}, "reason": "检查表"})
+			return err
+		}, "validation_failed", "table_legend_count_mismatch"},
+		{"table_legend_key_mismatch", func() error {
+			_, err := symbolTable.mapping(M{"kind": "checklist", "headers": []int{1}, "reason": "检查表", "legends": []M{
+				{"column": 2, "symbol": "○", "row": 1, "quote": "○到场"},
+				{"column": 2, "symbol": "○", "row": 1, "quote": "○到场"},
+			}})
+			return err
+		}, "validation_failed", "table_legend_key_mismatch"},
+		{"table_legend_anchor_invalid", func() error {
+			_, err := symbolTable.mapping(M{"kind": "checklist", "headers": []int{1}, "reason": "检查表", "legends": []M{
+				{"column": 2, "symbol": "○", "row": 2, "quote": "○"},
+				{"column": 2, "symbol": "√", "row": 1, "quote": "√远程"},
+			}})
+			return err
+		}, "validation_failed", "table_legend_anchor_invalid"},
+		{"table_legend_mixed_symbol", func() error {
+			_, err := symbolTable.mapping(M{"kind": "checklist", "headers": []int{1}, "reason": "检查表", "legends": []M{
+				{"column": 2, "symbol": "○", "row": 1, "quote": "○到场，√远程"},
+				{"column": 2, "symbol": "√", "row": 1, "quote": "√远程"},
+			}})
+			return err
+		}, "validation_failed", "table_legend_mixed_symbol"},
+
+		// Contract table forbidden
+		{"table_contract_score_forbidden", func() error {
+			jobs, _, err := contractTable.mappingJobs(M{}, M{"context_window": 16000, "max_tokens": 2000})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return jobs[0].validate(M{"kind": "score", "headers": []int{1}, "reason": "合同", "calculation": "sum", "total": []int{}, "groups": []M{{"item": 1, "limit": 2, "actual": 3, "rows": []int{2}}}})
+		}, "validation_failed", "table_contract_score_forbidden"},
+
+		// Long table partition checks (previously misclassified as "duplicate" #4)
+		{"table_win_header_out_of_scope", func() error {
+			return win2.check(tableMapping{Kind: "score", Headers: []int{2}, Calculation: "sum"}, longTable)
+		}, "validation_failed", "table_win_header_out_of_scope"},
+		{"table_win_total_cross_batch", func() error {
+			return win1.check(tableMapping{Kind: "score", Headers: []int{1}, Total: []int{42, 2}, Calculation: "sum"}, longTable)
+		}, "validation_failed", "table_win_total_cross_batch"},
+		{"table_win_group_rows_invalid", func() error {
+			return win1.check(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Groups: []scoreGroup{{Item: 1, Actual: 2, Limit: 3, Rows: nil}}}, longTable)
+		}, "validation_failed", "table_win_group_rows_invalid"},
+		{"table_win_score_row_invalid", func() error {
+			return win2.check(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Groups: []scoreGroup{{Item: 1, Actual: 2, Limit: 3, Rows: []int{2}}}}, longTable)
+		}, "validation_failed", "table_win_score_row_invalid"},
+		{"table_win_score_omitted", func() error {
+			return win1.check(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Groups: []scoreGroup{{Item: 1, Actual: 2, Limit: 3, Rows: []int{2}}}}, longTable)
+		}, "validation_failed", "table_win_score_omitted"},
+
+		// Score table validations (including previously misclassified as "duplicate" #5, #6, #7 + #26)
+		{"table_group_schema_invalid", func() error {
+			_, err := baseTable.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Groups: []scoreGroup{{Item: 2, Actual: 3, Rows: []int{2, 3}}}})
+			return err
+		}, "validation_failed", "table_group_schema_invalid"},
+		{"table_group_col_invalid", func() error {
+			_, err := baseTable.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Groups: []scoreGroup{{Item: 2, Actual: 3, Limit: 9, Rows: []int{2, 3}}}})
+			return err
+		}, "validation_failed", "table_group_col_invalid"},
+		{"table_level_header_invalid", func() error {
+			dupHead := sampleGrid(t, []string{"指标", "优", "优", "实得"}, []string{"甲 " + sentinel, "10", "8", "8"})
+			_, err := dupHead.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Groups: []scoreGroup{{Item: 1, Actual: 4, Levels: []int{2, 3}, Rows: []int{2}}}})
+			return err
+		}, "validation_failed", "table_level_header_invalid"},
+		{"table_total_overlaps_rows", func() error {
+			_, err := baseTable.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Total: []int{2, 3}, Groups: []scoreGroup{{Item: 2, Actual: 3, Limit: 4, Rows: []int{2, 3}}}})
+			return err
+		}, "validation_failed", "table_total_overlaps_rows"},
+		{"table_actual_col_duplicate", func() error {
+			g := scoreGroup{Item: 2, Actual: 3, Limit: 4, Rows: []int{2, 3}}
+			_, err := baseTable.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Total: []int{4, 3}, Groups: []scoreGroup{g, g}})
+			return err
+		}, "validation_failed", "table_actual_col_duplicate"},
+		{"table_score_row_invalid", func() error {
+			_, err := baseTable.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Total: []int{4, 3}, Groups: []scoreGroup{{Item: 2, Actual: 3, Limit: 4, Rows: []int{3, 2}}}})
+			return err
+		}, "validation_failed", "table_score_row_invalid"},
+		{"table_item_cell_missing", func() error {
+			emptyItem := sampleGrid(t, []string{"指标", "上限", "实得"}, []string{"", "10", "8"})
+			_, err := emptyItem.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Groups: []scoreGroup{{Item: 1, Limit: 2, Actual: 3, Rows: []int{2}}}})
+			return err
+		}, "validation_failed", "table_item_cell_missing"},
+		{"table_actual_value_invalid", func() error {
+			_, err := badScoreTable.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Groups: []scoreGroup{{Item: 1, Limit: 2, Actual: 3, Rows: []int{2}}}})
+			return err
+		}, "validation_failed", "table_actual_value_invalid"},
+		{"table_limit_cell_invalid", func() error {
+			badLim := sampleGrid(t, []string{"指标", "上限", "实得"}, []string{"甲 " + sentinel, "待定", "5"})
+			_, err := badLim.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Groups: []scoreGroup{{Item: 1, Limit: 2, Actual: 3, Rows: []int{2}}}})
+			return err
+		}, "validation_failed", "table_limit_cell_invalid"},
+		{"table_cap_quote_invalid", func() error {
+			_, err := baseTable.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Total: []int{4, 3}, Groups: []scoreGroup{{Item: 2, Actual: 3, Rows: []int{2, 3}, Caps: []string{"10", "（10分）"}}}})
+			return err
+		}, "citation_mismatch", "table_cap_quote_invalid"},
+		{"table_level_value_invalid", func() error {
+			badLvl := sampleGrid(t, []string{"指标", "优", "实得"}, []string{"甲 " + sentinel, "无", "8"})
+			_, err := badLvl.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Groups: []scoreGroup{{Item: 1, Levels: []int{2}, Actual: 3, Rows: []int{2}}}})
+			return err
+		}, "validation_failed", "table_level_value_invalid"},
+		{"table_limit_negative", func() error {
+			_, err := badScoreTable.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Groups: []scoreGroup{{Item: 1, Limit: 2, Actual: 3, Rows: []int{3}}}})
+			return err
+		}, "validation_failed", "table_limit_negative"},
+		{"table_deduction_invalid", func() error {
+			_, err := levelsTable.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Groups: []scoreGroup{{Item: 1, Levels: []int{2, 3}, Actual: 4, Deduction: 5, Rows: []int{2}}}})
+			return err
+		}, "validation_failed", "table_deduction_invalid"},
+		{"table_weight_cell_invalid", func() error {
+			zeroLim := sampleGrid(t, []string{"指标", "权重", "上限", "实得"}, []string{"甲 " + sentinel, "100%", "0", "0"})
+			_, err := zeroLim.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "weighted", Groups: []scoreGroup{{Item: 1, Weight: 2, Limit: 3, Actual: 4, Rows: []int{2}}}})
+			return err
+		}, "validation_failed", "table_weight_cell_invalid"},
+		{"table_weight_value_invalid", func() error {
+			badW := sampleGrid(t, []string{"指标", "权重", "上限", "实得"}, []string{"甲 " + sentinel, "120%", "10", "8"})
+			_, err := badW.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "weighted", Groups: []scoreGroup{{Item: 1, Weight: 2, Limit: 3, Actual: 4, Rows: []int{2}}}})
+			return err
+		}, "validation_failed", "table_weight_value_invalid"},
+		{"table_subtotal_cell_missing", func() error {
+			_, err := subtotalTable.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Groups: []scoreGroup{{Group: 1, Item: 2, Limit: 3, Actual: 4, Subtotal: 5, Rows: []int{2, 3}}}})
+			return err
+		}, "validation_failed", "table_subtotal_cell_missing"},
+		{"table_header_contains_score", func() error {
+			_, err := baseTable.score(tableMapping{Kind: "score", Headers: []int{1, 2}, Calculation: "sum", Total: []int{4, 3}, Groups: []scoreGroup{{Item: 2, Actual: 3, Limit: 4, Rows: []int{3}}}})
+			return err
+		}, "validation_failed", "table_header_contains_score"},
+		{"table_item_missing_score", func() error {
+			blankActual := sampleGrid(t, []string{"指标", "上限", "实得"}, []string{"甲 " + sentinel, "10", "8"}, []string{"乙 " + sentinel, "10", ""})
+			_, err := blankActual.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Groups: []scoreGroup{{Item: 1, Limit: 2, Actual: 3, Rows: []int{2}}}})
+			return err
+		}, "validation_failed", "table_item_missing_score"},
+		{"table_actual_cell_unverified", func() error {
+			_, err := baseTable.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Total: []int{4, 3}, Groups: []scoreGroup{{Item: 2, Actual: 3, Limit: 4, Rows: []int{2}}}})
+			return err
+		}, "validation_failed", "table_actual_cell_unverified"},
+		{"table_subtotal_scope_invalid", func() error {
+			orphanSub := sampleGrid(t, []string{"指标", "上限", "实得", "小计"}, []string{"甲 " + sentinel, "10", "8", "8"}, []string{"", "", "", "9"})
+			_, err := orphanSub.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Groups: []scoreGroup{{Item: 1, Limit: 2, Actual: 3, Subtotal: 4, Rows: []int{2}}}})
+			return err
+		}, "validation_failed", "table_subtotal_scope_invalid"},
+		{"table_subtotal_value_missing", func() error {
+			badSubVal := sampleGrid(t, []string{"指标", "上限", "实得", "小计"}, []string{"甲 " + sentinel, "10", "8", "待填"})
+			_, err := badSubVal.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "sum", Groups: []scoreGroup{{Item: 1, Limit: 2, Actual: 3, Subtotal: 4, Rows: []int{2}}}})
+			return err
+		}, "validation_failed", "table_subtotal_value_missing"},
+		{"table_weight_sum_invalid", func() error {
+			_, err := weightedTable.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "weighted", Groups: []scoreGroup{{Item: 1, Weight: 2, Limit: 3, Actual: 4, Rows: []int{2, 3}}}})
+			return err
+		}, "validation_failed", "table_weight_sum_invalid"},
+
+		// Score evidence (checkedJudgments E1-E7)
+		{"score_ev_results_mismatch", func() error {
+			_, err := checkedJudgments(M{"results": []M{}}, []M{{"cell": "R2C3"}}, nil, nil)
+			return err
+		}, "validation_failed", "score_ev_results_mismatch"},
+		{"score_ev_item_invalid", func() error {
+			_, err := checkedJudgments(M{"results": []M{{"cell": "R2C3", "judgment": "bad", "reason": "x", "sources": []int{}}}}, []M{{"cell": "R2C3"}}, nil, nil)
+			return err
+		}, "validation_failed", "score_ev_item_invalid"},
+		{"score_ev_source_index_invalid", func() error {
+			_, err := checkedJudgments(M{"results": []M{{"cell": "R2C3", "judgment": "uncertain", "reason": "x", "sources": []int{9}}}}, []M{{"cell": "R2C3"}}, []passage{{text: sentinel}}, nil)
+			return err
+		}, "id_mismatch", "score_ev_source_index_invalid"},
+		{"score_ev_cross_item_source", func() error {
+			_, err := checkedJudgments(M{"results": []M{{"cell": "R2C3", "judgment": "support", "reason": "x", "sources": []int{1}}}}, []M{{"cell": "R2C3"}}, []passage{{text: sentinel}}, map[string]map[int]bool{"R2C3": {2: false}})
+			return err
+		}, "validation_failed", "score_ev_cross_item_source"},
+		{"score_ev_no_delivery_proof", func() error {
+			_, err := checkedJudgments(M{"results": []M{{"cell": "R2C3", "judgment": "support", "reason": "x", "sources": []int{1}}}}, []M{{"cell": "R2C3"}}, []passage{{contract: true, text: sentinel}}, nil)
+			return err
+		}, "evidence_mismatch", "score_ev_no_delivery_proof"},
+		{"score_ev_unrelated_invalid", func() error {
+			_, err := checkedJudgments(M{"results": []M{{"cell": "R2C3", "judgment": "unrelated", "reason": "x", "sources": []int{1}}}}, []M{{"cell": "R2C3"}}, []passage{{text: sentinel}}, nil)
+			return err
+		}, "validation_failed", "score_ev_unrelated_invalid"},
+		{"score_ev_conflict_omitted", func() error {
+			_, err := checkedJudgments(M{"results": []M{{"cell": "R2C3", "judgment": "support", "reason": "x", "sources": []int{1}}}}, []M{{"cell": "R2C3"}}, []passage{{text: sentinel}, {text: sentinel}}, map[string]map[int]bool{"R2C3": {1: true, 2: true}})
+			return err
+		}, "validation_failed", "score_ev_conflict_omitted"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.trigger()
+			if err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+			reason, code, label := validationDetail(err)
+			if reason != tc.wantReason || code != tc.wantCode || label == "" || !internalCode.MatchString(code) {
+				t.Fatalf("got reason=%q code=%q label=%q, want reason=%q code=%q", reason, code, label, tc.wantReason, tc.wantCode)
+			}
+			if strings.Contains(code+label+err.Error(), sentinel) {
+				t.Fatalf("sentinel leaked in validation error: %q %q %q", code, label, err.Error())
+			}
+			fields := M{"attempt": 1, "phase": "validate", "validation_code": code}
+			s.attemptResult(ctx, fields, reason, label, "retry", 0)
+		})
+	}
+
+	rows := readEvents(t, s.runtime)
+	if strings.Contains(pack(rows)+pack(act.issues), sentinel) {
+		t.Fatal("sentinel leaked into runtime log or model_issues")
+	}
+}
+
+func TestTableMappingRetryFeedbackAndLogCorrelation(t *testing.T) {
+	t.Setenv("AUDIT_DEFAULT_TEXT_PROTOCOL", "")
+	const sentinel = "private-table-secret"
+
+	makeEvidenceSet := func(t *testing.T) evidenceSet {
+		t.Helper()
+		tab := sampleGrid(t,
+			[]string{"序号", "巡检项", "数量"},
+			[]string{"1", "设备巡检 " + sentinel, "5"},
+			[]string{"2", "机房巡检 " + sentinel, "3"},
+		)
+		var passages []passage
+		for _, r := range tab.rows {
+			passages = append(passages, r.src)
+		}
+		return evidenceSet{files: []M{tab.file}, passages: passages}
+	}
+
+	t.Run("retry_succeeds_after_250ms_with_feedback_and_correlation", func(t *testing.T) {
+		var calls atomic.Int32
+		var secondSystem string
+		gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req M
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode request: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			msgs := maps(req["messages"])
+			task := unpack(str(msgs[len(msgs)-1], "content"))
+			batchID := str(task, "batch_id")
+			turn := calls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if turn == 1 {
+				// Missing other_numeric_columns -> table_unmapped_numeric_cols
+				bad := pack(M{"batch_id": batchID, "kind": "ledger", "headers": []int{1}, "reason": "台账", "other_numeric_columns": []int{}})
+				_, _ = io.WriteString(w, sseContent("```json\n"+bad+"\n```")+sseLine(M{}, "stop")+sseDone)
+				return
+			}
+			secondSystem = str(msgs[0], "content")
+			good := pack(M{"batch_id": batchID, "kind": "ledger", "headers": []int{1}, "reason": "台账", "other_numeric_columns": []int{1, 3}})
+			_, _ = io.WriteString(w, sseContent("```json\n"+good+"\n```")+sseLine(M{}, "stop")+sseDone)
+		}))
+		defer gateway.Close()
+
+		s := &Server{runtime: newRuntimeLog(t.TempDir()), key: make([]byte, 32)}
+		opID := uid()
+		act := &modelActivity{capture: true}
+		s.modelActivity.Store(opID, act)
+		ctx := context.WithValue(
+			withTrace(context.Background(), traceInfo{request: uid(), operation: opID, kind: "audit"}),
+			modelActivityKey{}, act,
+		)
+		model := textModelForRun(s.composeModel("team", Entity{}, M{
+			"url": gateway.URL, "api_key": "sk-private-key", "model_id": "m",
+			"context_window": 32768, "text_protocol": textStream, "max_retries": 1,
+		}))
+		run := tableRun{server: s, op: Operation{ID: opID, OwnerID: "team", Type: "audit"}, body: M{}, model: model}
+		if !run.prepare(ctx, makeEvidenceSet(t)) {
+			t.Fatal("prepare cancelled unexpectedly")
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected 2 calls, got %d", calls.Load())
+		}
+		if !strings.Contains(secondSystem, "上次校验失败：") || !strings.Contains(secondSystem, "原表仍有数值列未说明用途") {
+			t.Fatalf("retry feedback missing in system message: %q", secondSystem)
+		}
+		if str(run.reports[0], "state") != "complete" {
+			t.Fatalf("expected complete table report, got %+v", run.reports[0])
+		}
+		rows := readEvents(t, s.runtime)
+		if strings.Contains(pack(rows)+pack(act.issues), "private-") {
+			t.Fatal("leaked private content")
+		}
+		var starts, attempts []M
+		for _, row := range rows {
+			if strings.HasPrefix(str(row, "event"), "model.") && (num(row, "table_index", 0) != 1 ||
+				num(row, "table_batch", 0) != 1 || num(row, "table_batches", 0) != 1 ||
+				num(row, "row_start", 0) != 1 || num(row, "row_end", 0) != 3) {
+				t.Fatalf("missing retry table coordinates: %+v", row)
+			}
+			switch row["event"] {
+			case "model.start":
+				starts = append(starts, row)
+			case "model.attempt":
+				attempts = append(attempts, row)
+			}
+		}
+		if len(starts) != 2 || len(attempts) != 2 {
+			t.Fatalf("expected 2 starts & 2 attempts, got %d/%d", len(starts), len(attempts))
+		}
+		if pack(attempts[0]["unmapped_columns"]) != "[1,3]" || num(attempts[0], "unmapped_count", 0) != 2 ||
+			attempts[1]["unmapped_columns"] != nil || starts[1]["unmapped_columns"] != nil {
+			t.Fatal("missing or stale unmapped column metadata")
+		}
+		callID := str(attempts[0], "call_id")
+		if callID == "" || str(attempts[1], "call_id") != callID || str(starts[1], "call_id") != callID {
+			t.Fatal("call_id not shared across retry")
+		}
+		if attempts[0]["stage"] != "table_mapping" || attempts[0]["level"] != "warn" ||
+			attempts[0]["reason"] != "validation_failed" || attempts[0]["validation_code"] != "table_unmapped_numeric_cols" ||
+			attempts[0]["next"] != "retry" || num(attempts[0], "delay_ms", 0) != 250 ||
+			num(attempts[0], "status", 0) != 200 || attempts[0]["finish_reason"] != "stop" || !flag(attempts[0], "stream_done") {
+			t.Fatalf("unexpected 1st attempt: %+v", attempts[0])
+		}
+		if starts[1]["retry_of_reason"] != "validation_failed" || starts[1]["retry_of_code"] != "table_unmapped_numeric_cols" {
+			t.Fatalf("2nd model.start missing retry correlation: %+v", starts[1])
+		}
+		if attempts[1]["level"] != "info" || attempts[1]["reason"] != "ok" || attempts[1]["next"] != "complete" ||
+			attempts[1]["retry_of_reason"] != "validation_failed" || attempts[1]["retry_of_code"] != "table_unmapped_numeric_cols" {
+			t.Fatalf("unexpected 2nd attempt: %+v", attempts[1])
+		}
+		if len(act.issues) != 1 || act.retries != 1 ||
+			act.issues[0]["stage"] != "table_mapping" || act.issues[0]["validation_code"] != "table_unmapped_numeric_cols" ||
+			!flag(act.issues[0], "stream") || num(act.issues[0], "max_tokens", 0) != 16384 || num(act.issues[0], "request_bytes", 0) <= 0 {
+			t.Fatalf("unexpected model_issues: retries=%d issues=%+v", act.retries, act.issues)
+		}
+
+		// Verify reportView & centerReviewView expose model_issues while taskProgress does NOT
+		opMeta := M{"stage": "finished"}
+		s.addActivity(opID, opMeta, false)
+		op := Operation{ID: opID, OwnerID: "team", Type: "audit", Status: "completed", Body: pack(opMeta)}
+		audit := Audit{ID: uid(), OwnerID: "team", OperationID: opID, Body: pack(M{"table_state": "complete", "table_review": run.body["table_review"]})}
+		rv := reportView(nil, audit, op)
+		if len(maps(rv["model_issues"])) != 1 || num(rv, "model_issues_omitted", -1) != 0 || num(rv, "model_retries", 0) != 1 {
+			t.Fatalf("reportView did not expose model diagnostics: %+v", rv)
+		}
+		docOp := Operation{ID: opID, OwnerID: "team", Type: "doc_review", Status: "completed", Body: pack(opMeta)}
+		cv := s.centerReviewView(docOp)
+		if len(maps(cv["model_issues"])) != 1 || num(cv, "model_issues_omitted", -1) != 0 || num(cv, "model_retries", 0) != 1 {
+			t.Fatalf("centerReviewView did not expose model diagnostics: %+v", cv)
+		}
+		tp := s.taskProgress(op)
+		if tp["model_issues"] != nil || tp["model_issues_omitted"] != nil {
+			t.Fatalf("taskProgress must NOT expose model_issues: %+v", tp)
+		}
+		// Historical snapshot without model_issues omits those fields cleanly
+		legacyOp := Operation{ID: uid(), OwnerID: "team", Type: "audit", Status: "completed", Body: `{}`}
+		legacyRV := reportView(nil, Audit{ID: uid(), OwnerID: "team", OperationID: legacyOp.ID, Body: `{}`}, legacyOp)
+		if legacyRV["model_issues"] != nil || legacyRV["model_issues_omitted"] != nil || legacyRV["model_retries"] != nil {
+			t.Fatalf("historical snapshot should omit absent model diagnostics: %+v", legacyRV)
+		}
+	})
+
+	t.Run("two_different_validation_failures_exhausted", func(t *testing.T) {
+		var calls atomic.Int32
+		gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req M
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			msgs := maps(req["messages"])
+			batchID := str(unpack(str(msgs[len(msgs)-1], "content")), "batch_id")
+			w.Header().Set("Content-Type", "text/event-stream")
+			if calls.Add(1) == 1 {
+				bad1 := pack(M{"batch_id": batchID, "kind": "ledger", "headers": []int{1}, "reason": "台账", "other_numeric_columns": []int{}})
+				_, _ = io.WriteString(w, sseContent(bad1)+sseLine(M{}, "stop")+sseDone)
+				return
+			}
+			bad2 := pack(M{"batch_id": batchID, "kind": "ledger", "headers": []int{1}, "reason": strings.Repeat("长", 401), "other_numeric_columns": []int{1, 3}})
+			_, _ = io.WriteString(w, sseContent(bad2)+sseLine(M{}, "stop")+sseDone)
+		}))
+		defer gateway.Close()
+
+		s := &Server{runtime: newRuntimeLog(t.TempDir()), key: make([]byte, 32)}
+		act := &modelActivity{capture: true}
+		ctx := context.WithValue(withTrace(context.Background(), traceInfo{request: uid(), operation: uid(), kind: "audit"}), modelActivityKey{}, act)
+		model := textModelForRun(s.composeModel("team", Entity{}, M{"url": gateway.URL, "api_key": "k", "context_window": 32768, "text_protocol": textStream, "max_retries": 1}))
+		run := tableRun{server: s, op: Operation{ID: uid(), OwnerID: "team", Type: "audit"}, body: M{}, model: model}
+		if !run.prepare(ctx, makeEvidenceSet(t)) {
+			t.Fatal("prepare cancelled")
+		}
+		if str(run.reports[0], "state") != "pending" {
+			t.Fatalf("expected pending table, got %+v", run.reports[0])
+		}
+		pendingText := strings.Join(stringsOf(run.reports[0]["pending"]), " ")
+		if !strings.Contains(pendingText, "400 字") || strings.Contains(pendingText, "数值列") {
+			t.Fatalf("expected final failure reason (reason_too_long), got %q", pendingText)
+		}
+		if len(act.issues) != 2 ||
+			act.issues[0]["validation_code"] != "table_unmapped_numeric_cols" ||
+			act.issues[1]["validation_code"] != "table_reason_too_long" ||
+			act.issues[1]["retry_of_reason"] != "validation_failed" ||
+			act.issues[1]["retry_of_code"] != "table_unmapped_numeric_cols" ||
+			act.issues[1]["next"] != "exhausted" {
+			t.Fatalf("unexpected exhausted issues: %+v", act.issues)
+		}
+	})
+
+	t.Run("stale_invalid_cleared_when_second_attempt_fails_json_or_http", func(t *testing.T) {
+		for _, mode := range []string{"bad_json", "http_503"} {
+			t.Run(mode, func(t *testing.T) {
+				var calls atomic.Int32
+				gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var req M
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					msgs := maps(req["messages"])
+					batchID := str(unpack(str(msgs[len(msgs)-1], "content")), "batch_id")
+					if calls.Add(1) == 1 {
+						w.Header().Set("Content-Type", "text/event-stream")
+						bad1 := pack(M{"batch_id": batchID, "kind": "ledger", "headers": []int{1}, "reason": "台账", "other_numeric_columns": []int{}})
+						_, _ = io.WriteString(w, sseContent(bad1)+sseLine(M{}, "stop")+sseDone)
+						return
+					}
+					if mode == "bad_json" {
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = io.WriteString(w, sseContent("not-json-at-all private-raw-reply")+sseLine(M{}, "stop")+sseDone)
+						return
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, "private-upstream-503-body")
+				}))
+				defer gateway.Close()
+
+				s := &Server{runtime: newRuntimeLog(t.TempDir()), key: make([]byte, 32)}
+				act := &modelActivity{capture: true}
+				ctx := context.WithValue(withTrace(context.Background(), traceInfo{request: uid(), operation: uid(), kind: "audit"}), modelActivityKey{}, act)
+				model := textModelForRun(s.composeModel("team", Entity{}, M{"url": gateway.URL, "api_key": "k", "context_window": 32768, "text_protocol": textStream, "max_retries": 1}))
+				run := tableRun{server: s, op: Operation{ID: uid(), OwnerID: "team", Type: "audit"}, body: M{}, model: model}
+				if !run.prepare(ctx, makeEvidenceSet(t)) {
+					t.Fatal("prepare cancelled")
+				}
+				pendingText := strings.Join(stringsOf(run.reports[0]["pending"]), " ")
+				if strings.Contains(pendingText, "数值列") || strings.Contains(pendingText, "private-") {
+					t.Fatalf("stale 1st-attempt error or private payload leaked into pending: %q", pendingText)
+				}
+				if mode == "bad_json" && !strings.Contains(pendingText, "JSON") {
+					t.Fatalf("expected JSON error in pending, got %q", pendingText)
+				}
+				if mode == "http_503" && !strings.Contains(pendingText, "HTTP 503") {
+					t.Fatalf("expected HTTP 503 error in pending, got %q", pendingText)
+				}
+				if strings.Contains(pack(readEvents(t, s.runtime))+pack(act.issues), "private-") {
+					t.Fatal("private text leaked into logs or model_issues")
+				}
+			})
+		}
+	})
+}
+
+func tableTraceInputs(tables ...*nativeTable) evidenceSet {
+	var set evidenceSet
+	for i, table := range tables {
+		table.file["id"] = uid()
+		table.file["name"] = "private-name"
+		set.files = append(set.files, table.file)
+		for _, row := range table.rows {
+			grid := object(object(row.src.seg["locator_meta"])["table"])
+			grid["id"] = "private-table-" + string(rune('A'+i))
+			set.passages = append(set.passages, row.src)
+		}
+	}
+	return set
+}
+
+func TestTableMappingLocalFailures(t *testing.T) {
+	t.Run("skipped_before_request", func(t *testing.T) {
+		bad := sampleGrid(t, []string{"列一", "列二"})
+		object(object(bad.rows[0].src.seg["locator_meta"])["table"])["issue"] = "private-parse-error"
+		large := sampleGrid(t, []string{strings.Repeat("private-cell", 1000), "列二"})
+		longRow := sampleGrid(t, []string{"列一", "列二"}, []string{"值", strings.Repeat("private-cell", 1000)})
+		noModel := sampleGrid(t, []string{"列一", "列二"})
+		s := &Server{runtime: newRuntimeLog(t.TempDir())}
+		run := tableRun{server: s, body: M{}, model: M{"context_window": 3000, "max_tokens": 500}, issue: "private-model-error"}
+		if !run.prepare(context.Background(), tableTraceInputs(bad, large, longRow, noModel)) {
+			t.Fatal("prepare cancelled")
+		}
+		events := readEvents(t, s.runtime)
+		if len(events) != 4 || strings.Contains(pack(events), "private-") {
+			t.Fatal("expected four sanitized local failures without a model request")
+		}
+		for i, code := range []string{"table_source_issue", "table_header_over_budget", "table_row_over_budget", "table_model_unavailable"} {
+			row := events[i]
+			if row["event"] != "table.skipped" || row["stage"] != "table_mapping" || row["validation_code"] != code ||
+				num(row, "table_index", 0) != i+1 || run.reports[i]["state"] != "pending" {
+				t.Fatalf("incorrect preflight failure: %+v", row)
+			}
+		}
+		if num(events[2], "row_start", 0) != 2 || num(events[2], "row_end", 0) != 2 || num(events[3], "table_batch", 0) != 1 {
+			t.Fatal("missing blocked row or skipped batch number")
+		}
+	})
+
+	for _, code := range []string{"table_join_kind_mismatch", "table_weight_sum_invalid"} {
+		t.Run(code, func(t *testing.T) {
+			small := sampleGrid(t, []string{"事项", "说明"}, []string{"甲", "private-note"})
+			lines := [][]string{{"事项", "权重", "上限", "实得"}}
+			for range 25 {
+				lines = append(lines, []string{"private-value", "2%", "10", "8"})
+			}
+			set := tableTraceInputs(small, sampleGrid(t, lines...))
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req M
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				messages := maps(req["messages"])
+				input := unpack(str(messages[len(messages)-1], "content"))
+				rows := maps(input["rows"])
+				result := M{"batch_id": input["batch_id"], "headers": []int{1}, "reason": "private-reason", "kind": "form"}
+				if input["table"] == "private-table-B" {
+					if code == "table_join_kind_mismatch" {
+						result["other_numeric_columns"] = []int{2, 3, 4}
+						if num(rows[0], "row", 0) > 1 {
+							result["kind"] = "ledger"
+						}
+					} else {
+						var owned []int
+						for _, row := range rows {
+							if n := num(row, "row", 0); n > 1 {
+								owned = append(owned, n)
+							}
+						}
+						result["kind"], result["calculation"], result["total"] = "score", "weighted", []int{}
+						result["groups"] = []M{{"item": 1, "weight": 2, "limit": 3, "actual": 4, "rows": owned}}
+					}
+				}
+				_ = json.NewEncoder(w).Encode(M{"choices": []M{{"message": M{"content": pack(result)}, "finish_reason": "stop"}}})
+			}))
+			defer gateway.Close()
+			s := &Server{runtime: newRuntimeLog(t.TempDir()), key: make([]byte, 32)}
+			model := textModelForRun(s.composeModel("team", Entity{}, M{
+				"url": gateway.URL, "api_key": "private-key", "text_protocol": textStandard,
+				"max_tokens": 480, "context_window": 32000, "max_concurrency": 3, "max_retries": 0,
+			}))
+			id := uid()
+			run := tableRun{server: s, op: Operation{ID: id, OwnerID: "team", Type: "audit"}, model: model, body: M{}}
+			ctx := withTrace(context.Background(), traceInfo{operation: id, kind: "audit"})
+			if !run.prepare(ctx, set) || run.reports[0]["state"] != "complete" || run.reports[1]["state"] != "pending" || len(run.checks) != 1 {
+				t.Fatalf("unexpected report or cache after finalization: %+v", run.reports)
+			}
+			events := readEvents(t, s.runtime)
+			if strings.Contains(pack(events), "private-") {
+				t.Fatal("table metadata or content leaked")
+			}
+			counts := map[[2]int]int{}
+			failed := 0
+			for _, e := range events {
+				if e["operation_id"] != id || e["stage"] != "table_mapping" {
+					t.Fatalf("missing task context: %+v", e)
+				}
+				index, batch := num(e, "table_index", 0), num(e, "table_batch", 0)
+				if e["event"] == "table.validation_failed" {
+					failed++
+					if e["validation_code"] != code || index != 2 || num(e, "table_batches", 0) != 2 || e["call_id"] != nil {
+						t.Fatalf("unexpected local validation: %+v", e)
+					}
+					if code == "table_join_kind_mismatch" && (batch != 2 || num(e, "row_start", 0) != 25 || num(e, "row_end", 0) != 26) {
+						t.Fatal("missing conflicting batch")
+					}
+					if code == "table_weight_sum_invalid" && (batch != 0 || e["row_start"] != nil || e["row_end"] != nil) {
+						t.Fatal("a whole-table weight error must not blame a single batch")
+					}
+					continue
+				}
+				if e["event"] == "model.attempt" && e["reason"] != "ok" {
+					t.Fatalf("each window should succeed: %+v", e)
+				}
+				key := [2]int{index, batch}
+				want := map[[2]int][3]int{{1, 1}: {1, 1, 2}, {2, 1}: {2, 1, 24}, {2, 2}: {2, 25, 26}}
+				got := [3]int{num(e, "table_batches", 0), num(e, "row_start", 0), num(e, "row_end", 0)}
+				if expected, ok := want[key]; !ok || expected != got {
+					t.Fatalf("wrong owned window: %+v", e)
+				}
+				counts[key]++
+			}
+			if failed != 1 || len(counts) != 3 {
+				t.Fatalf("missing failure or window: %d %+v", failed, counts)
+			}
+			for _, count := range counts {
+				if count != 3 {
+					t.Fatal("expected queue, start and attempt for each window")
+				}
+			}
+		})
+	}
+}
+
+func TestTableMappingBoundedColumnNumbers(t *testing.T) {
+	values := make([]string, 40)
+	for i := range values {
+		values[i] = "1"
+	}
+	err := sampleGrid(t, values).accountColumns(tableMapping{Auxiliary: []int{2}})
+	if err == nil {
+		t.Fatal("omitted numeric columns accepted")
+	}
+	fields := M{}
+	addTableValidationFields(fields, err)
+	missing, ok := fields["unmapped_columns"].([]int)
+	if !ok || len(missing) != 32 || missing[0] != 1 || missing[1] != 3 || missing[31] != 33 || num(fields, "unmapped_count", 0) != 39 {
+		t.Fatalf("unbounded or unordered physical columns: %+v", fields)
+	}
+	if _, code, _ := validationDetail(safeTableRequestError(err)); code != "table_unmapped_numeric_cols" {
+		t.Fatal("lost validation issue on the report path")
+	}
+}
+
+func TestTableMappingWeightDiagnostics(t *testing.T) {
+	for value, label := range map[string]string{"待定": "无法解析", "120%": "超出"} {
+		table := sampleGrid(t, []string{"指标", "权重", "上限", "实得"}, []string{"甲", value, "10", "8"})
+		_, err := table.score(tableMapping{Kind: "score", Headers: []int{1}, Calculation: "weighted",
+			Groups: []scoreGroup{{Item: 1, Weight: 2, Limit: 3, Actual: 4, Rows: []int{2}}}})
+		if err == nil {
+			t.Fatal("invalid weight accepted")
+		}
+		_, code, message := validationDetail(err)
+		if code != "table_weight_value_invalid" || !strings.Contains(message, label) {
+			t.Fatalf("wrong numeric weight diagnosis: %s %s", code, message)
+		}
+	}
+}
+
+// A physical 22 x 8 grid with four level columns, no checkbox and 18 scores.
+// Neither the numeric denominator nor the total may come from the response.
+func TestIndexedScoreColumnRepair(t *testing.T) {
+	t.Setenv("AUDIT_DEFAULT_TEXT_PROTOCOL", "")
+	for _, scenario := range []string{"recovered", "wrong_total", "still_omitted"} {
+		t.Run(scenario, func(t *testing.T) {
+			rows := [][]string{
+				{"合成打分样例", "", "", "", "", "", "", ""},
+				{"记录类别", "甲", "", "", "", "", "", ""},
+				{"序号", "指标", "上限", "优", "良", "中", "低", "实得"},
+			}
+			var detail []int
+			total := 0
+			for i := 1; i <= 18; i++ {
+				n := i%4 + 1
+				total += n
+				rows = append(rows, []string{strconv.Itoa(i), "合成项目" + strconv.Itoa(i), "4", "4", "3", "2", "1", strconv.Itoa(n)})
+				detail = append(detail, i+3)
+			}
+			written := total
+			if scenario == "wrong_total" {
+				written++
+			}
+			rows = append(rows, []string{"", "合计", "", "", "", "", "", strconv.Itoa(written)})
+			tab := sampleGrid(t, rows...)
+			set := evidenceSet{files: []M{tab.file}}
+			for _, r := range tab.rows {
+				set.passages = append(set.passages, r.src)
+			}
+			var calls atomic.Int32
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req M
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				msg := maps(req["messages"])
+				in := unpack(str(msg[len(msg)-1], "content"))
+				prompt := str(msg[0], "content")
+				if pack(in["numeric_columns"]) != "[1,3,4,5,6,7,8]" || len(maps(in["rows"])) != 22 || strings.Contains(prompt, "合成项目") {
+					t.Error("altered physical grid or echoed source into system prompt")
+				}
+				g := M{"item": 2, "limit": 3, "actual": 8, "rows": detail}
+				if calls.Add(1) == 1 {
+					if !strings.Contains(prompt, "没有单独勾选列") {
+						t.Error("missing level instructions")
+					}
+				} else {
+					if !strings.Contains(prompt, "[4,5,6,7]") || !strings.Contains(prompt, "levels") {
+						t.Error("retry missing physical columns")
+					}
+					if scenario != "still_omitted" {
+						g["levels"] = []int{4, 5, 6, 7}
+					}
+				}
+				reply := M{"batch_id": in["batch_id"], "kind": "score", "headers": []int{3}, "calculation": "sum", "groups": []M{g}, "other_numeric_columns": []int{1}, "total": []int{22, 8}, "reason": "四档计分"}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(M{"choices": []M{{"finish_reason": "stop", "message": M{"content": pack(reply)}}}})
+			}))
+			defer gateway.Close()
+			s := &Server{runtime: newRuntimeLog(t.TempDir()), key: make([]byte, 32)}
+			model := textModelForRun(s.composeModel("team", Entity{}, M{"url": gateway.URL, "model_id": "m", "api_key": uid(), "context_window": 32768, "text_protocol": textStandard, "max_retries": 1}))
+			run := tableRun{server: s, op: Operation{ID: uid(), OwnerID: "team", Type: "audit"}, body: M{"review_version": indexedReviewVersion}, model: model}
+			if !run.prepare(context.Background(), set) || calls.Load() != 2 || len(run.reports) != 1 {
+				t.Fatalf("unexpected retries: %d", calls.Load())
+			}
+			report := run.reports[0]
+			if scenario == "still_omitted" {
+				if str(report, "state") != "pending" || len(run.checks) != 0 || report["computed"] != nil {
+					t.Fatal("accepted incomplete column mapping")
+				}
+				return
+			}
+			if str(report, "state") != "running" || len(maps(report["items"])) != 18 || str(report, "computed") != strconv.Itoa(total) || len(run.checks) != 1 {
+				t.Fatalf("unverified score mapping: %s %v", str(report, "state"), report["pending"])
+			}
+			if (len(stringsOf(report["differences"])) > 0) != (scenario == "wrong_total") {
+				t.Fatal("wrong discrepancy detection")
+			}
+		})
+	}
+}

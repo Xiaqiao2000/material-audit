@@ -1,0 +1,259 @@
+/* ==========================================================================
+   Shared Report Finding, Citation & Excerpt Styles
+   Scoped strictly to .audit-report-page and .audit-evidence-drawer so
+   AuditReportView, FindingCard, CitationExcerptBox, and SnapshotTextDrawer
+   share one single source of truth with zero duplicated scoped CSS.
+   ========================================================================== */
+
+:is(.audit-report-page, .audit-evidence-drawer) .point-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .point-source-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-size: 11px;
+  line-height: 17px;
+  color: var(--c-muted, #586878);
+  background: #f2f5f8;
+  border: 1px solid var(--c-line, #dce2e7);
+  white-space: nowrap;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .report-basis-card {
+  border: 1px solid var(--c-line, #dce2e7);
+  border-radius: 5px;
+  padding: 14px 16px;
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .finding-verbatim-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--c-ink, #233245);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .finding-verbatim-text.is-expanded {
+  display: block;
+  overflow: visible;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .finding-verbatim-text.is-suggestion {
+  color: #215239;
+  font-size: 12.5px;
+  flex: 1 1 auto;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .finding-empty-text {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .finding-suggestion-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .finding-field-label {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  margin-top: 2px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 17px;
+  color: #1f563a;
+  background: #eaf5ef;
+  border: 1px solid #c3dfd0;
+  white-space: nowrap;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .point-card-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .disclosure-toggle-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 4px;
+  border: 1px solid var(--c-line, #dce2e7);
+  background: #ffffff;
+  font: inherit;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--c-blue, var(--brand-primary, #284b9a));
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .disclosure-toggle-btn:hover {
+  border-color: var(--c-blue, var(--brand-primary, #284b9a));
+  background: #f3f7fc;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .disclosure-toggle-btn.is-evidence {
+  color: var(--c-ink, #233245);
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .disclosure-toggle-btn.is-evidence:hover {
+  color: var(--c-blue, var(--brand-primary, #284b9a));
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .finding-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 4px;
+  border: 1px solid var(--c-line, #dce2e7);
+  background: #f8fafc;
+  min-width: 0;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .detail-field-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--c-muted, #586878);
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .detail-field.is-advice .detail-field-label {
+  color: #21573b;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .detail-field-text {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--c-ink, #233245);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .detail-field.is-advice .detail-field-text {
+  color: #215239;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .sources {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin: 11px 0;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .sources button {
+  appearance: none;
+  background: #ffffff;
+  border: 1px solid var(--c-line, #dce2e7);
+  border-radius: 4px;
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--c-ink, #233245);
+  cursor: pointer;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .sources button:hover {
+  background: #f3f6f8;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .sources [aria-pressed="true"] {
+  color: var(--c-blue, var(--brand-primary, #284b9a));
+  border-color: #a6c5de;
+  background: #edf5fb;
+  font-weight: 600;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .excerpt {
+  border: 1px solid var(--c-line, #dce2e7);
+  border-radius: 4px;
+  padding: 10px;
+  margin-top: 10px;
+  background: #ffffff;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .excerpt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .evidence-file,
+:is(.audit-report-page, .audit-evidence-drawer) .source-path {
+  margin: 0;
+  color: var(--c-muted, #586878);
+  font-weight: 400;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .locator {
+  font-family: var(--font-mono, ui-monospace, "PingFang SC", monospace);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-ink, #233245);
+  margin: 4px 0 10px;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .locator-src {
+  font-weight: 400;
+  color: var(--c-muted, #586878);
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .header-only-note {
+  margin-bottom: 8px;
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .quote,
+:is(.audit-report-page, .audit-evidence-drawer) .unreadable {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.7;
+  background: #f4f7fa;
+  padding: 9px 11px;
+  border-left: 2px solid #aabfd0;
+  color: var(--c-ink, #233245);
+}
+
+:is(.audit-report-page, .audit-evidence-drawer) .quote-highlight {
+  background: var(--highlight-bg, #fef08a);
+  color: var(--highlight-ink, #543b0b);
+  padding: 1px 3px;
+  border-radius: 2px;
+  font-weight: 650;
+}
+
+@media (forced-colors: active) {
+  :is(.audit-report-page, .audit-evidence-drawer) .sources [aria-pressed="true"],
+  :is(.audit-report-page, .audit-evidence-drawer) .quote-highlight {
+    forced-color-adjust: none;
+    border: 1px solid ButtonText;
+  }
+}

@@ -1,0 +1,20 @@
+# MaterialAuditPrefix=@PREFIX@
+[Unit]
+Description=AI material audit service
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@PREFIX@
+ExecStart=@PREFIX@/auditctl run
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=120
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

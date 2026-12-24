@@ -1,0 +1,43 @@
+/* Shared Material Library Primitives (reuses theme.css .swiss-chip/.el-table & report-primitives.css .muted/.segment-text) */
+
+.materials-page .dot-sep, .preview-wrap .dot-sep { color: var(--border-strong, #b8bfc9); }
+.materials-page .muted, .preview-wrap .muted, .upload-dialog-body .muted, .revision-wrap .muted, .edit-suggest-banner .muted { font-size: 12px; }
+.materials-page .text-danger, .el-dropdown-menu__item .text-danger { color: var(--status-fail, #b42b25); }
+.materials-page .mb-12, .upload-dialog-body .mb-12, .edit-suggest-banner.mb-12 { margin-bottom: 12px; }
+.materials-page .mr-4, .edit-suggest-banner .mr-4 { margin-right: 4px; }
+.materials-page .ml-4, .preview-wrap .ml-4, .el-dropdown-menu__item .ml-4 { margin-left: 4px; }
+.upload-folder-bar .ml-auto { margin-left: auto; }
+.materials-page .truncate-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.materials-page .swiss-chip.has-tooltip { cursor: help; }
+
+.materials-page .table-shell, .upload-dialog-body .table-shell, .revision-wrap .table-shell {
+  border: 1px solid var(--border-light, #d8dce3);
+  border-radius: var(--radius-sm, 4px);
+  overflow: hidden;
+  background: var(--bg-surface, #ffffff);
+}
+.materials-page .table-shell:focus-visible { outline: 2px solid var(--brand-primary, #284b9a); outline-offset: 2px; }
+.materials-page .table-shell .el-table td.el-table__cell,
+.upload-dialog-body .table-shell .el-table td.el-table__cell,
+.revision-wrap .table-shell .el-table td.el-table__cell { vertical-align: middle; padding-top: 10px; padding-bottom: 10px; }
+.materials-page .table-shell .el-table__inner-wrapper::before,
+.upload-dialog-body .table-shell .el-table__inner-wrapper::before,
+.revision-wrap .table-shell .el-table__inner-wrapper::before { display: none; }
+
+.materials-page .tag-pill, .edit-suggest-banner .tag-pill {
+  display: inline-block; padding: 1px 6px; font-size: 12px; line-height: 1.45;
+  color: var(--text-secondary, #3f3f46); background: var(--bg-subtle, #f0f2f5);
+  border: 1px solid var(--border-light, #d8dce3); border-radius: var(--radius-sm, 4px); white-space: nowrap;
+}
+
+.materials-page .parse-quiet-ok, .preview-wrap .parse-quiet-ok, .revision-wrap .parse-quiet-ok, .upload-dialog-body .parse-quiet-ok {
+  display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; color: var(--text-secondary, #3f3f46); white-space: nowrap;
+}
+.materials-page .parse-quiet-ok .el-icon, .preview-wrap .parse-quiet-ok .el-icon, .revision-wrap .parse-quiet-ok .el-icon, .upload-dialog-body .parse-quiet-ok .el-icon {
+  color: var(--status-pass, #16653e);
+}
+
+@media (forced-colors: active) {
+  .materials-page .tag-pill, .edit-suggest-banner .tag-pill,
+  .materials-page .table-shell, .upload-dialog-body .table-shell, .revision-wrap .table-shell { border: 1px solid CanvasText; }
+}

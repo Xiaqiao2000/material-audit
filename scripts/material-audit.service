@@ -1,0 +1,27 @@
+[Unit]
+Description=Material audit web service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=material-audit
+Group=material-audit
+WorkingDirectory=/opt/material-audit/current
+EnvironmentFile=/etc/material-audit/service.env
+Environment=AUDIT_PARSER=/opt/material-audit/current/parser-py/parser_cli.py
+Environment=AUDIT_PYTHON=/opt/material-audit/current/venv/bin/python
+Environment=AUDIT_STORAGE=/var/lib/material-audit
+ExecStart=/opt/material-audit/current/audit-server
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+StateDirectory=material-audit
+
+[Install]
+WantedBy=multi-user.target

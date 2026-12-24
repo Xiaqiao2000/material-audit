@@ -1,0 +1,135 @@
+.dc-page,
+.dc-stack {
+  display: grid;
+  gap: 18px;
+  align-content: start;
+  min-width: 0;
+}
+.dc-page .page-header {
+  margin-bottom: 0;
+}
+.dc-toolbar,
+.dc-actions,
+.dc-heading,
+.dc-pager {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.dc-heading {
+  justify-content: space-between;
+}
+.dc-heading h2,
+.dc-heading h3 {
+  margin: 0;
+}
+.dc-surface,
+.dc-box {
+  background: var(--el-bg-color, white);
+  border: 1px solid var(--el-border-color-light);
+  border-radius: 8px;
+}
+.dc-surface {
+  overflow: hidden;
+}
+.dc-box,
+.dc-toolbar {
+  padding: 16px 20px;
+}
+.dc-pager {
+  padding: 12px 16px;
+  justify-content: flex-end;
+}
+.dc-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 18px;
+}
+.dc-field {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  font-size: 14px;
+}
+.dc-full {
+  grid-column: 1/-1;
+}
+.dc-field input,
+.dc-field select,
+.dc-field textarea,
+.dc-toolbar input,
+.dc-toolbar select,
+.dc-actions select {
+  min-width: 0;
+  box-sizing: border-box;
+  border: 1px solid var(--el-border-color);
+  border-radius: 4px;
+  padding: 7px 10px;
+  font: inherit;
+  color: var(--el-text-color-primary);
+  background: var(--el-bg-color, white);
+}
+.dc-field textarea {
+  resize: vertical;
+}
+.dc-field input:focus-visible,
+.dc-field select:focus-visible,
+.dc-field textarea:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+}
+.dc-form .dc-actions {
+  justify-content: flex-end;
+}
+.dc-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  text-align: left;
+}
+.dc-table th,
+.dc-table td {
+  padding: 13px 16px;
+  border-top: 1px solid var(--el-border-color-light);
+  overflow-wrap: anywhere;
+}
+.dc-table th {
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-secondary);
+  white-space: nowrap;
+}
+.dc-table .el-button + .el-button {
+  margin-left: 8px;
+}
+.dc-empty {
+  text-align: center;
+  color: var(--el-text-color-secondary);
+  padding: 32px;
+}
+.dc-link {
+  font: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  color: var(--el-color-primary);
+  text-align: left;
+}
+.dc-quote {
+  border-left: 3px solid var(--el-border-color);
+  padding-left: 12px;
+  color: var(--el-text-color-regular);
+}
+.dc-lines {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.dc-subtle {
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
+}
+.dc-stack details > summary {
+  cursor: pointer;
+  color: var(--el-color-primary);
+}
+

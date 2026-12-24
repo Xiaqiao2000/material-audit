@@ -1,0 +1,39 @@
+# Python & caches
+__pycache__/
+*.pyc
+.venv/
+.ruff_cache/
+
+# OS & editor junk
+.DS_Store
+
+# Runtime storage, logs, build artifacts
+/audit-storage/
+/backend-go/audit-storage/
+/backend-go/audit-server
+/backend-go/web/dist/*
+!/backend-go/web/dist/.keep
+/backend-go/logs/
+/logs/
+/frontend/node_modules/
+/frontend/dist/
+
+# Secrets & local environment files
+.env
+*.env
+!*.env.example
+service.env
+*.key
+*.pem
+
+# Local materials, release packages, outputs, previews, and internal collaboration logs
+/发布包/
+/outputs/
+/预览/
+/协作留言板.md
+/docs/BATCH-1224-*.md
+/docs/*-2026*.md
+/docs/*.png
+/frontend/HANDOFF.md
+/frontend/review-design.html
+/tests/frontend_*_handoff.md
