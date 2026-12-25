@@ -700,3 +700,266 @@ func TestStage3PulledContractUnitsAdjacentExceptionAndSupplement(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanFileBatchesStage1WirePayloadNeverOverflows(t *testing.T) {
+	verifyStage1FitsAll := func(t *testing.T, label string, set evidenceSet, model M, prompt string, points []M) (fileBatchPlan, []fileBatch) {
+		t.Helper()
+		ledger := buildContractLedger("owner-wire", set, nil)
+		plan := planFileBatches(set, model, prompt, ledger, points)
+		deliveryGroups := 0
+		for _, fb := range plan.Batches {
+			deliveryGroups += len(fb.Window.groups)
+		}
+		contractBatches, _ := planContractWindows(set, model, prompt, len(plan.Batches)+1, deliveryGroups, true, plan.OrderedPoints)
+
+		allBatches := make([]fileBatch, 0, len(plan.Batches)+len(contractBatches))
+		allBatches = append(allBatches, plan.Batches...)
+		allBatches = append(allBatches, contractBatches...)
+
+		capRunes := num(model, "context_window", 16000) - num(model, "max_tokens", 1600)
+		promptRunes := len([]rune(prompt))
+
+		seenUnits := 0
+		byPointUnits := map[string]int{}
+		for bi, fb := range allBatches {
+			w := fb.Window
+			w.labels = true
+			isContractBatch := bi >= len(plan.Batches)
+			for _, src := range w.sources {
+				if isContractBatch && !src.contract {
+					t.Fatalf("%s: contract batch %d mixed delivery unit", label, fb.Index)
+				}
+				if !isContractBatch && src.contract {
+					t.Fatalf("%s: delivery batch %d mixed contract unit", label, fb.Index)
+				}
+				if seenUnits >= len(set.reviewFacts) {
+					t.Fatalf("%s: covered more units than reviewFacts", label)
+				}
+				orig := set.reviewFacts[seenUnits].original
+				if src.text != orig.text || str(src.file, "id") != str(orig.file, "id") || str(src.seg, "id") != str(orig.seg, "id") {
+					t.Fatalf("%s: unit %d altered or out of order", label, seenUnits)
+				}
+				seenUnits++
+			}
+			if len(fb.RuleGroups) == 0 {
+				t.Fatalf("%s: batch %d has 0 RuleGroups", label, fb.Index)
+			}
+			for rgi, rg := range fb.RuleGroups {
+				ps := make([]M, len(rg))
+				for i, p := range rg {
+					ps[i] = scopeInputPoint(p)
+					byPointUnits[str(p, "id")] += len(w.sources)
+				}
+				req := newCompactRequest(w)
+				pay, id := req.payload(ps)
+				pay["batch_id"] = id
+				totalRunes := promptRunes + len([]rune(pack(pay))) + 128
+				if totalRunes > capRunes {
+					t.Fatalf("%s: batch %d ruleGroup %d overflowed strict_batch cap: %d > %d (groups=%d units=%d rules=%d)",
+						label, fb.Index, rgi, totalRunes, capRunes, len(w.groups), len(w.sources), len(rg))
+				}
+				// Also verify worst-case sparse retry dropping group 0 with only_groups on all rules in rg.
+				if len(w.groups) > 1 {
+					retryReq := newCompactRequest(w)
+					for _, p := range rg {
+						parts := make([]groupPart, len(w.groups))
+						parts[0] = groupPart{mark: 'N'}
+						retryReq.parts[str(p, "id")] = parts
+					}
+					psRetry := make([]M, len(rg))
+					for i, p := range rg {
+						psRetry[i] = scopeInputPoint(p)
+					}
+					rPay, rID := retryReq.payload(psRetry)
+					rPay["batch_id"] = rID
+					retryRunes := promptRunes + len([]rune(pack(rPay))) + 128
+					if retryRunes > capRunes {
+						t.Fatalf("%s: batch %d ruleGroup %d sparse retry overflowed strict_batch cap: %d > %d",
+							label, fb.Index, rgi, retryRunes, capRunes)
+					}
+				}
+			}
+		}
+		if seenUnits != len(set.reviewFacts) {
+			t.Fatalf("%s: covered %d/%d original units", label, seenUnits, len(set.reviewFacts))
+		}
+		for _, p := range points {
+			if got := byPointUnits[str(p, "id")]; got != len(set.reviewFacts) {
+				t.Fatalf("%s: point %s covered %d/%d units", label, str(p, "id"), got, len(set.reviewFacts))
+			}
+		}
+		return plan, contractBatches
+	}
+
+	// Build a dense 17+1-scale synthetic fixture with heavy checkbox + table JSON overhead
+	// that fits raw text < 21,000 runes per 16-group/99-unit file yet exceeds 32,768 wire runes if unsplit.
+	buildDenseCheckboxTableSet := func(denseRows int) evidenceSet {
+		set := evidenceSet{compact: true, layered: true, reviewStage: "standard"}
+		var reviewTables []M
+		for fi := 1; fi <= 16; fi++ {
+			fid := fmt.Sprintf("deliv-%02d", fi)
+			f := M{
+				"id": fid, "name": fmt.Sprintf("第%02d份月度系统巡检与运维质量核验交付材料记录表_2026Q1.docx", fi),
+				"purpose": "delivery", "sha256": digest([]byte(fid)), "revision_id": "rev-1",
+				"parse_version_id": "pv-" + fid, "parse_status": "parsed", "char_count": 400,
+				"checkbox_review": M{"version": 1}, "checkbox_state": "complete",
+			}
+			set.files = append(set.files, f)
+			text := fmt.Sprintf("巡检报告 %02d 摘要记录：系统运行正常，无重大告警。", fi)
+			seg := M{"id": fid + "-p1", "text": text, "locator_label": "第1段", "locator_type": "docx_paragraph"}
+			p := passage{file: f, seg: seg, text: text, layered: true}
+			set.passages = append(set.passages, p)
+			set.reviewFacts = append(set.reviewFacts, reviewFact{offset: len(set.reviewFacts), original: p, source: p, summary: text})
+		}
+
+		// File 17: dense checkbox + annotated table rows (mimics the 16-group / 99-unit batch #14 overflow).
+		denseID := "deliv-17-dense"
+		denseFile := M{
+			"id": denseID, "name": "核心信息系统安全巡检与多维勾选检查明细总表_2026年度综合版.docx",
+			"purpose": "delivery", "sha256": digest([]byte(denseID)), "revision_id": "rev-1",
+			"parse_version_id": "pv-" + denseID, "parse_status": "parsed", "char_count": denseRows * 90,
+			"checkbox_review": M{"version": 1}, "checkbox_state": "complete",
+		}
+		set.files = append(set.files, denseFile)
+		headers := []string{"R1C1=检查大类与编号", "R1C2=核验细项说明", "R1C3=主机/网络/存储/安全勾选结果", "R1C4=复核人及异常整改备注"}
+		for r := 1; r <= denseRows; r++ {
+			tid := fmt.Sprintf("tbl-dense-%02d", (r-1)/6+1)
+			if (r-1)%6 == 0 {
+				reviewTables = append(reviewTables, M{"file_id": denseID, "parse_version_id": "pv-" + denseID, "id": tid, "kind": "ledger", "state": "complete"})
+			}
+			text := fmt.Sprintf("项%02d | 主机日志与权限核验 | ☑ 正常 ☐ 异常 ☐ 需跟进 ☐ 已豁免 ☐ 待复查 | 复核记录第%02d行无异常", r, r)
+			seg := M{
+				"id":            fmt.Sprintf("dense-r%03d", r),
+				"text":          text,
+				"locator_label": fmt.Sprintf("第%d页表%d第%d行", (r-1)/10+1, (r-1)/6+1, (r-1)%6+1),
+				"locator_type":  "docx_paragraph",
+				"_table_context": M{
+					"id":      tid,
+					"row":     (r-1)%6 + 1,
+					"kind":    "ledger",
+					"headers": headers,
+					"cells":   [][3]int{{1, 0, 5}, {2, 8, 22}, {3, 25, 65}, {4, 68, 86}},
+				},
+				"selections": []M{
+					{"state": "checked", "label": "正常", "symbol": "☑"},
+					{"state": "unchecked", "label": "异常", "symbol": "☐"},
+					{"state": "unchecked", "label": "需跟进", "symbol": "☐"},
+					{"state": "unchecked", "label": "已豁免", "symbol": "☐"},
+					{"state": "unchecked", "label": "待复查", "symbol": "☐"},
+				},
+			}
+			p := passage{file: denseFile, seg: seg, text: text, layered: true}
+			set.passages = append(set.passages, p)
+			set.reviewFacts = append(set.reviewFacts, reviewFact{offset: len(set.reviewFacts), original: p, source: p, summary: text})
+		}
+
+		// 66-page contract creating a ~4,000-rune compact contract_ledger.
+		cf := M{
+			"id": "contract-66p", "name": "2026年度核心基础设施运维与安全保障服务主合同及补充条款.pdf",
+			"purpose": "contract", "sha256": digest([]byte("contract-66p")), "revision_id": "rev-1",
+			"parse_version_id": "pv-c66", "parse_status": "parsed", "char_count": 66 * 120,
+			"checkbox_review": M{"version": 1}, "checkbox_state": "complete",
+		}
+		set.contracts = append(set.contracts, cf)
+		for pg := 1; pg <= 66; pg++ {
+			text := fmt.Sprintf("第%d条 运维服务范围与 SLA 指标约定：乙方应按月开展现场巡检、漏洞排查与应急演练，除经甲方书面批准豁免外不得延期。", pg)
+			seg := M{"id": fmt.Sprintf("c-p%02d", pg), "text": text, "locator_label": fmt.Sprintf("第%d页", pg), "locator_type": "pdf_page"}
+			p := passage{file: cf, seg: seg, text: text, contract: true, layered: true}
+			set.passages = append(set.passages, p)
+			set.reviewFacts = append(set.reviewFacts, reviewFact{offset: len(set.reviewFacts), original: p, source: p, summary: text})
+		}
+
+		set.index = buildEvidenceIndex(set, M{"tables": reviewTables})
+		return set
+	}
+
+	points := append(makeBatchTestPoints(), M{
+		"id": "opt-c01", "code": "R-C01", "title": "勾选完整性与异常留痕",
+		"standard": "核对全部勾选框与表格记录是否完整一致", "review_group": "材料与引用",
+	})
+	prompt := labelGroupPrompt + crossCheckPrompt + tableInstructions + fileBatchLedgerPromptNote
+
+	t.Run("dense_checkbox_table_65536_32768", func(t *testing.T) {
+		set := buildDenseCheckboxTableSet(96)
+		model := M{"context_window": 65536, "max_tokens": 32768, "text_protocol": textStandard}
+		plan, _ := verifyStage1FitsAll(t, "dense_65536_32768", set, model, prompt, points)
+
+		// Verify dense file 17 was split into multiple safe batches rather than overflowing 32,768.
+		denseBatches := 0
+		for _, fb := range plan.Batches {
+			for _, f := range fb.Files {
+				if str(f, "id") == "deliv-17-dense" {
+					denseBatches++
+					// Also confirm double-prefix bug is fixed: each fitted batch packs all 8 rules into 1 job.
+					if len(fb.RuleGroups) != 1 || len(fb.RuleGroups[0]) != len(points) {
+						t.Fatalf("expected all %d rules packed into 1 job for fitted batch %d (inputRunes=%d), got %d rule groups",
+							len(points), fb.Index, fb.InputRunes, len(fb.RuleGroups))
+					}
+				}
+			}
+		}
+		if denseBatches < 2 {
+			t.Fatalf("expected dense 96-row checkbox+table file to split into >=2 safe batches, got %d", denseBatches)
+		}
+	})
+
+	t.Run("stream_protocol_dense_tables", func(t *testing.T) {
+		set := buildDenseCheckboxTableSet(60)
+		model := M{"context_window": 32768, "max_tokens": 16384, "text_protocol": textStream}
+		plan, _ := verifyStage1FitsAll(t, "stream_32768_16384", set, model, prompt, points)
+		for _, fb := range plan.Batches {
+			if len(fb.Window.groups) > fileBatchStreamGroups {
+				t.Fatalf("stream batch %d has %d groups > %d", fb.Index, len(fb.Window.groups), fileBatchStreamGroups)
+			}
+		}
+	})
+
+	t.Run("tight_context_single_group_split", func(t *testing.T) {
+		// Single 12-unit group whose dense JSON exceeds a tight 12000/4000 context cap.
+		set := evidenceSet{compact: true, layered: true, reviewStage: "standard"}
+		f := M{
+			"id": "tight-1", "name": "紧凑检查表.docx", "purpose": "delivery",
+			"sha256": digest([]byte("tight-1")), "revision_id": "rev-1",
+			"parse_version_id": "pv-tight-1", "parse_status": "parsed", "char_count": 1500,
+			"checkbox_review": M{"version": 1}, "checkbox_state": "complete",
+		}
+		set.files = []M{f}
+		headers := []string{"R1C1=项目编号", "R1C2=核心核查内容与标准要求说明", "R1C3=现场勾选核验详情与复核结论"}
+		for r := 1; r <= 12; r++ {
+			text := fmt.Sprintf("行%02d | %s | ☑ 符合 ☐ 不符合 ☐ 不适用 ☐ 待整改 ☐ 豁免", r, strings.Repeat("检", 80))
+			seg := M{
+				"id": fmt.Sprintf("tight-r%02d", r), "text": text,
+				"locator_label": fmt.Sprintf("表1第%d行", r), "locator_type": "docx_paragraph",
+				"_table_context": M{
+					"id": "tbl-tight", "row": r, "kind": "ledger",
+					"headers": headers, "cells": [][3]int{{1, 0, 3}, {2, 6, 86}, {3, 89, 120}},
+				},
+				"selections": []M{
+					{"state": "checked", "label": "符合", "symbol": "☑"},
+					{"state": "unchecked", "label": "不符合", "symbol": "☐"},
+					{"state": "unchecked", "label": "不适用", "symbol": "☐"},
+					{"state": "unchecked", "label": "待整改", "symbol": "☐"},
+					{"state": "unchecked", "label": "豁免", "symbol": "☐"},
+				},
+			}
+			p := passage{file: f, seg: seg, text: text, layered: true}
+			set.passages = append(set.passages, p)
+			set.reviewFacts = append(set.reviewFacts, reviewFact{offset: len(set.reviewFacts), original: p, source: p, summary: text})
+		}
+		cf := M{
+			"id": "tight-c1", "name": "合同.pdf", "purpose": "contract",
+			"sha256": digest([]byte("tight-c1")), "revision_id": "rev-1",
+			"parse_version_id": "pv-tight-c1", "parse_status": "parsed", "char_count": 200,
+			"checkbox_review": M{"version": 1}, "checkbox_state": "complete",
+		}
+		set.contracts = []M{cf}
+		cSeg := M{"id": "tc-1", "text": "第一条 乙方应按要求提交完整巡检核验记录。", "locator_label": "第1页", "locator_type": "pdf_page"}
+		cp := passage{file: cf, seg: cSeg, text: str(cSeg, "text"), contract: true, layered: true}
+		set.passages = append(set.passages, cp)
+		set.reviewFacts = append(set.reviewFacts, reviewFact{offset: len(set.reviewFacts), original: cp, source: cp, summary: cp.text})
+		set.index = buildEvidenceIndex(set, M{"tables": []M{{"file_id": "tight-1", "parse_version_id": "pv-tight-1", "id": "tbl-tight", "kind": "ledger", "state": "complete"}}})
+
+		model := M{"context_window": 12000, "max_tokens": 4000, "text_protocol": textStandard}
+		verifyStage1FitsAll(t, "tight_12000_4000", set, model, prompt, points[:4])
+	})
+}

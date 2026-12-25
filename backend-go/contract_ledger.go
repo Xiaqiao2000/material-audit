@@ -163,12 +163,92 @@ func matchContractBackwardScopeCue(norm string) bool {
 	return false
 }
 
-// matchContractException is a zero-regex exact equivalent of:
-// 除外|例外|除非|除[^。；\r\n]{0,48}外|豁免|免于|无需|另有约定|另行约定|但是|但[^。；\r\n]{0,24}(?:除外|不适用|不计入|免除|另行)|变更|延期|取消|作废|不适用
+func isRoutineChangeBoundary(s string) bool {
+	if s == "" {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(s)
+	switch r {
+	case ' ', '\t', '\r', '\n', '　', '。', '，', ',', '；', ';', '：', ':', '、',
+		'）', ')', '》', '」', '”', '"', '】', ']', '！', '!', '？', '?', '|', '/':
+		return true
+	}
+	for _, tail := range []string{"流程", "制度", "规范", "台账", "记录", "机制", "要求", "工作", "工单", "日志", "窗口", "评审", "回退", "验证", "测试", "上线", "发布", "内", "及", "和", "与", "等", "的"} {
+		if strings.HasPrefix(s, tail) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTechChangeAfterAllowed(s string) bool {
+	if isRoutineChangeBoundary(s) {
+		return true
+	}
+	for _, lead := range []string{"需", "须", "应", "前", "后", "时", "中", "由", "按", "经", "走", "审批", "管理", "操作", "实施", "申请"} {
+		if strings.HasPrefix(s, lead) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRoutineITChangeAt(text string, abs int) bool {
+	const needle = "变更"
+	before := text[:abs]
+	after := text[abs+len(needle):]
+	// Only narrow well-bounded routine IT operations change-management terms
+	// (never unbounded prefixes like "单"/"管理"/"实施"/"计划" that could mask
+	// "变更单价", "变更管理费", "变更实施期限", or "变更计划交付次数").
+	for _, suf := range []string{"审批", "管理", "流程", "记录", "工单", "台账", "日志", "窗口", "评审", "回退"} {
+		if strings.HasPrefix(after, suf) {
+			rest := after[len(suf):]
+			if isRoutineChangeBoundary(rest) {
+				return true
+			}
+		}
+	}
+	for _, pre := range []string{"配置", "版本", "代码"} {
+		if strings.HasSuffix(before, pre) && isTechChangeAfterAllowed(after) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonRoutineContractChange(text string) bool {
+	if containsAny(text,
+		"变更协议", "变更条款", "变更约定", "变更为", "合同变更", "协议变更",
+		"条款变更", "内容变更", "范围变更", "期限变更", "金额变更", "费用变更",
+		"主体变更", "书面变更", "协商变更", "重大变更", "擅自变更",
+		"改为", "调至", "调整为", "延长至", "缩短至", "减少至", "增加至") {
+		return true
+	}
+	const needle = "变更"
+	for pos := 0; pos < len(text); {
+		idx := strings.Index(text[pos:], needle)
+		if idx < 0 {
+			return false
+		}
+		abs := pos + idx
+		if !isRoutineITChangeAt(text, abs) {
+			return true
+		}
+		pos = abs + len(needle)
+	}
+	return false
+}
+
+// matchContractException recalls genuine contract exceptions, revocations,
+// deferrals, and term amendments while avoiding false recall on bounded routine
+// IT operations change-management phrases (e.g. "故障处置与变更审批").
 func matchContractException(text string) bool {
 	if containsAny(text,
 		"除外", "例外", "除非", "豁免", "免于", "无需",
-		"另有约定", "另行约定", "但是", "变更", "延期", "取消", "作废", "不适用") {
+		"另有约定", "另行约定", "但是", "延期", "取消", "作废", "撤销", "不适用") {
+		return true
+	}
+	if strings.Contains(text, "变更") && hasNonRoutineContractChange(text) {
 		return true
 	}
 	if strings.Contains(text, "除") && strings.Contains(text, "外") && hasPrefixBoundedCue(text, "除", 48, "外") {

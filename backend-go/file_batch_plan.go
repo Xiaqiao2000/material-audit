@@ -268,15 +268,29 @@ func packRulesForWindowWithCosts(w strictWindow, model M, prompt string, prefixR
 	}
 	output := fileBatchOutputBudget(model)
 	maxByOutput := max(1, min(len(reviewDomains), (output-64)/(180+18*len(w.groups)+3*len(w.sources))))
-	room := synthesisBudget(model, prompt) - prefixRunes - windowInputRunes - 256
-	if room < 256 {
-		room = 256
+	// Keep heavy contract Stage-1 windows (e.g. >=8 groups & >=20 units & >=12k
+	// window runes, matching the 52KB real timeout cliff) below reasoning latency
+	// limits without weakening normal delivery packing or sparse contract benchmarks.
+	if w.input != nil && flag(w.input, "contract_batch") && len(w.groups) >= 8 && len(w.sources) >= 20 && windowInputRunes >= 12000 {
+		maxByOutput = min(maxByOutput, 4)
+	}
+	extraPrefix := prefixRunes
+	if w.input != nil && w.input["contract_ledger"] != nil {
+		extraPrefix = 0
+	}
+	room := synthesisBudget(model, prompt) - extraPrefix - windowInputRunes - 128
+	if room < 0 {
+		room = 0
+	}
+	onlyGroupsReserve := 0
+	if w.compact && len(w.groups) > 1 {
+		onlyGroupsReserve = 20 + len(w.groups)*4
 	}
 	var batches [][]M
 	var cur []M
 	cost := 0
 	for i, p := range points {
-		n := pointCosts[i]
+		n := pointCosts[i] + onlyGroupsReserve
 		if len(cur) > 0 && (len(cur) >= maxByOutput || cost+n > room) {
 			batches = append(batches, cur)
 			cur = nil
@@ -289,6 +303,205 @@ func packRulesForWindowWithCosts(w strictWindow, model M, prompt string, prefixR
 		batches = append(batches, cur)
 	}
 	return batches
+}
+
+// stage1PayloadFits verifies the exact Stage-1 wire-size invariant enforced by
+// strict_batch.go:292 (prompt + compact.payload(points) + batch_id + 128 <= context_window - max_tokens).
+func stage1PayloadFits(w strictWindow, points []M, prompt string, model M) bool {
+	capRunes := num(model, "context_window", 16000) - num(model, "max_tokens", 1600)
+	promptRunes := utf8.RuneCountInString(prompt)
+	ps := make([]M, len(points))
+	for i, p := range points {
+		ps[i] = scopeInputPoint(p)
+	}
+	var pay M
+	var id string
+	if w.compact && len(w.groups) > 0 {
+		pay, id = newCompactRequest(w).payload(ps)
+	} else {
+		pay = merge(M{"points": ps}, w.input)
+		id = digest([]byte(w.key + pack(ps)))[:24]
+	}
+	pay["batch_id"] = id
+	return promptRunes+packedRuneCount(pay)+128 <= capRunes
+}
+
+// ensureRuleGroupsFit guarantees that any multi-rule group whose exact wire
+// payload exceeds the Stage-1 cap is split into smaller rule groups without
+// dropping any rule or weakening strict_batch.go:292.
+func ensureRuleGroupsFit(w strictWindow, ruleGroups [][]M, prompt string, model M) [][]M {
+	if len(ruleGroups) == 0 {
+		return nil
+	}
+	var out [][]M
+	var fitGroup func(rg []M)
+	fitGroup = func(rg []M) {
+		if len(rg) <= 1 || stage1PayloadFits(w, rg, prompt, model) {
+			out = append(out, rg)
+			return
+		}
+		mid := len(rg) / 2
+		fitGroup(rg[:mid])
+		fitGroup(rg[mid:])
+	}
+	for _, rg := range ruleGroups {
+		fitGroup(rg)
+	}
+	return out
+}
+
+func fileBatchShellRunes(inventoryFiles []M, compactLedger M, contractBatch bool) int {
+	shell := M{
+		"task":        "strict_review",
+		"file_batch":  true,
+		"batch":       999,
+		"first_unit":  9999,
+		"files":       inventoryFiles,
+		"batch_files": []int{999, 999},
+		"units":       []M{},
+		"unit_count":  999,
+		"groups":      []M{},
+		"first_group": 999,
+		"review_unit": "group",
+	}
+	if contractBatch {
+		shell["contract_batch"] = true
+	}
+	if compactLedger != nil {
+		shell["contract_ledger"] = compactLedger
+	}
+	return packedRuneCount(shell)
+}
+
+func effectiveFileBatchInputBudget(model M, prompt string, inventoryFiles []M, compactLedger M, prefixRunes, invRunes int, pointCosts []int, contractBatch bool) int {
+	inputBudget := fileBatchInputBudget(model, prompt, prefixRunes, invRunes)
+	largestPoint := 0
+	for _, c := range pointCosts {
+		if c > largestPoint {
+			largestPoint = c
+		}
+	}
+	hardBudget := synthesisBudget(model, prompt) - fileBatchShellRunes(inventoryFiles, compactLedger, contractBatch) - largestPoint - 128
+	if hardBudget < inputBudget {
+		return max(512, hardBudget)
+	}
+	return inputBudget
+}
+
+func buildFileBatchUnitItem(p passage, unitIndex, fileRef int, headers any, headersJSON *string, compact bool, gIdx, rIdx int) M {
+	item := selectionContext(M{
+		"index":    unitIndex,
+		"text":     p.text,
+		"file":     fileRef,
+		"position": p.seg["locator_label"],
+	}, p)
+	if compact {
+		item["ref"] = sourceAlias(gIdx, rIdx)
+	} else {
+		item["group"] = gIdx + 1
+	}
+	if t := tableContext(p); headers != nil && t != nil && sameTableHeaders(headers, headersJSON, t["headers"]) {
+		ct := merge(M{}, t)
+		delete(ct, "headers")
+		item["table"] = ct
+	}
+	return item
+}
+
+func chunkPlannedFiles(files []plannedDeliveryFile, blocks []plannedGroupBlock) []plannedDeliveryFile {
+	if len(files) <= 1 {
+		return files
+	}
+	present := make(map[int]bool, len(files))
+	for _, blk := range blocks {
+		present[blk.fileRef] = true
+	}
+	out := make([]plannedDeliveryFile, 0, len(files))
+	for _, df := range files {
+		if present[df.fileRef] {
+			out = append(out, df)
+		}
+	}
+	if len(out) == 0 {
+		return files[:1]
+	}
+	return out
+}
+
+func splitOversizedSingleBlock(blk plannedGroupBlock) (plannedGroupBlock, plannedGroupBlock) {
+	mid := len(blk.sources) / 2
+	left := blk
+	left.sources = blk.sources[:mid]
+	right := blk
+	right.firstSrc = blk.firstSrc + mid
+	right.sources = blk.sources[mid:]
+	return left, right
+}
+
+// fitStage1Chunks verifies that every materialized Stage-1 job in blocks fits
+// strict_batch.go:292 on the wire; if any dense metadata/table/checkbox payload
+// still exceeds the cap, it splits cleanly across group (or unit) boundaries
+// without dropping or truncating any original text.
+func fitStage1Chunks(
+	files []plannedDeliveryFile,
+	blocks []plannedGroupBlock,
+	inventoryFiles []M,
+	compactLedger M,
+	prefixRunes int,
+	model M,
+	prompt string,
+	compact bool,
+	labels bool,
+	contractBatch bool,
+	orderedPoints []M,
+	pointCosts []int,
+) [][]plannedGroupBlock {
+	if len(blocks) == 0 {
+		return nil
+	}
+	probe := materializeFileBatch(
+		999,
+		chunkPlannedFiles(files, blocks),
+		blocks,
+		inventoryFiles,
+		compactLedger,
+		prefixRunes,
+		model,
+		prompt,
+		compact,
+		labels,
+		contractBatch,
+		9999,
+		orderedPoints,
+		pointCosts,
+		len(files) == 1,
+		99,
+		99,
+		false,
+	)
+	allFit := true
+	for _, rg := range probe.RuleGroups {
+		if !stage1PayloadFits(probe.Window, rg, prompt, model) {
+			allFit = false
+			break
+		}
+	}
+	if allFit {
+		return [][]plannedGroupBlock{blocks}
+	}
+	if len(blocks) > 1 {
+		mid := len(blocks) / 2
+		left := fitStage1Chunks(files, blocks[:mid], inventoryFiles, compactLedger, prefixRunes, model, prompt, compact, labels, contractBatch, orderedPoints, pointCosts)
+		right := fitStage1Chunks(files, blocks[mid:], inventoryFiles, compactLedger, prefixRunes, model, prompt, compact, labels, contractBatch, orderedPoints, pointCosts)
+		return append(left, right...)
+	}
+	if len(blocks[0].sources) > 1 {
+		lBlk, rBlk := splitOversizedSingleBlock(blocks[0])
+		left := fitStage1Chunks(files, []plannedGroupBlock{lBlk}, inventoryFiles, compactLedger, prefixRunes, model, prompt, compact, labels, contractBatch, orderedPoints, pointCosts)
+		right := fitStage1Chunks(files, []plannedGroupBlock{rBlk}, inventoryFiles, compactLedger, prefixRunes, model, prompt, compact, labels, contractBatch, orderedPoints, pointCosts)
+		return append(left, right...)
+	}
+	return [][]plannedGroupBlock{blocks}
 }
 
 // fileBatch represents one Stage-1 delivery-bounded window (1-2 delivery files,
@@ -367,9 +580,9 @@ func planFileBatchesInternal(set evidenceSet, model M, prompt string, ledger *co
 		ledgerKey = ledger.Key
 	}
 	invRunes := utf8.RuneCountInString(pack(inventoryFiles))
-	inputBudget := fileBatchInputBudget(model, prompt, prefixRunes, invRunes)
 	orderedPoints, mandatoryCount := orderedBatchPoints(points)
 	pointCosts := precomputePointCosts(orderedPoints, set.compact)
+	inputBudget := effectiveFileBatchInputBudget(model, prompt, inventoryFiles, compactLedger, prefixRunes, invRunes, pointCosts, false)
 
 	plan := fileBatchPlan{
 		OrderedPoints:   orderedPoints,
@@ -423,7 +636,11 @@ func planFileBatchesInternal(set evidenceSet, model M, prompt string, ledger *co
 	for i := 0; i < len(deliveryFiles); {
 		cur := deliveryFiles[i]
 		if cur.mustIsolate {
-			chunks := splitDeliveryGroupsKeepingTables(cur.groups, maxGroups, inputBudget)
+			rawChunks := splitDeliveryGroupsKeepingTables(cur.groups, maxGroups, inputBudget)
+			var chunks [][]plannedGroupBlock
+			for _, raw := range rawChunks {
+				chunks = append(chunks, fitStage1Chunks([]plannedDeliveryFile{cur}, raw, inventoryFiles, compactLedger, prefixRunes, model, prompt, set.compact, set.compact, false, orderedPoints, pointCosts)...)
+			}
 			for partIdx, chunk := range chunks {
 				fb := materializeFileBatch(
 					len(plan.Batches)+1,
@@ -466,28 +683,32 @@ func planFileBatchesInternal(set evidenceSet, model M, prompt string, ledger *co
 				i++
 			}
 		}
-		fb := materializeFileBatch(
-			len(plan.Batches)+1,
-			paired,
-			combinedGroups,
-			inventoryFiles,
-			compactLedger,
-			prefixRunes,
-			model,
-			prompt,
-			set.compact,
-			set.compact,
-			false,
-			groupOffset,
-			orderedPoints,
-			pointCosts,
-			len(paired) == 1 && (cur.hasTable || cur.manual),
-			1,
-			1,
-			computeWindowKeys,
-		)
-		groupOffset += len(fb.Window.groups)
-		plan.Batches = append(plan.Batches, fb)
+		fitted := fitStage1Chunks(paired, combinedGroups, inventoryFiles, compactLedger, prefixRunes, model, prompt, set.compact, set.compact, false, orderedPoints, pointCosts)
+		for partIdx, chunk := range fitted {
+			chunkFiles := chunkPlannedFiles(paired, chunk)
+			fb := materializeFileBatch(
+				len(plan.Batches)+1,
+				chunkFiles,
+				chunk,
+				inventoryFiles,
+				compactLedger,
+				prefixRunes,
+				model,
+				prompt,
+				set.compact,
+				set.compact,
+				false,
+				groupOffset,
+				orderedPoints,
+				pointCosts,
+				len(chunkFiles) == 1 && (chunkFiles[0].hasTable || chunkFiles[0].manual || len(fitted) > 1),
+				partIdx+1,
+				len(fitted),
+				computeWindowKeys,
+			)
+			groupOffset += len(fb.Window.groups)
+			plan.Batches = append(plan.Batches, fb)
+		}
 		i++
 	}
 
@@ -525,8 +746,8 @@ func planContractWindowsInternal(set evidenceSet, model M, prompt string, startB
 	maxGroups := fileBatchMaxGroups(model)
 	inventoryFiles := buildFileInventory(set.files, set.contracts)
 	invRunes := utf8.RuneCountInString(pack(inventoryFiles))
-	inputBudget := fileBatchInputBudget(model, prompt, 0, invRunes)
 	pointCosts := precomputePointCosts(orderedPoints, set.compact)
+	inputBudget := effectiveFileBatchInputBudget(model, prompt, inventoryFiles, nil, 0, invRunes, pointCosts, true)
 
 	refs := make(map[string]int, len(set.files)+len(set.contracts))
 	for _, group := range [][]M{set.files, set.contracts} {
@@ -557,7 +778,11 @@ func planContractWindowsInternal(set evidenceSet, model M, prompt string, startB
 	groupOffset := startGroupOffset
 	totalGroups := 0
 	for _, cf := range contractFiles {
-		chunks := splitDeliveryGroupsKeepingTables(cf.groups, maxGroups, inputBudget)
+		rawChunks := splitDeliveryGroupsKeepingTables(cf.groups, maxGroups, inputBudget)
+		var chunks [][]plannedGroupBlock
+		for _, raw := range rawChunks {
+			chunks = append(chunks, fitStage1Chunks([]plannedDeliveryFile{cf}, raw, inventoryFiles, nil, 0, model, prompt, set.compact, labels, true, orderedPoints, pointCosts)...)
+		}
 		for partIdx, chunk := range chunks {
 			fb := materializeFileBatch(
 				startBatch+len(batches),
@@ -616,6 +841,18 @@ func buildPlannedDeliveryFile(set evidenceSet, allSources []passage, tableContex
 			headers = tc["headers"]
 			isScore = str(tc, "kind") == "score"
 		}
+		gStub := M{"group": 99, "first": 9999, "last": 9999, "file": fileRef}
+		if set.compact {
+			gStub["key"] = "P"
+		}
+		if lead != "" {
+			gStub["context"] = lead
+		}
+		if headers != nil {
+			gStub["headers"] = headers
+		}
+		groupRunes := packedRuneCount(gStub) + 2
+		var headersJSON string
 		var groupSources []passage
 		chars := 0
 		pending := false
@@ -625,21 +862,17 @@ func buildPlannedDeliveryFile(set evidenceSet, allSources []passage, tableContex
 				break
 			}
 			r := utf8.RuneCountInString(p.text)
-			if len(groupSources) > 0 && chars+r > fileBatchMaxGroupRunes {
+			item := buildFileBatchUnitItem(p, 9999, fileRef, headers, &headersJSON, set.compact, fileBatchStandardGroups-1, fileBatchMaxGroupUnits-1)
+			itemRunes := packedRuneCount(item) + 1
+			if len(groupSources) > 0 && (chars+r > fileBatchMaxGroupRunes || groupRunes+itemRunes > inputBudget) {
 				break
 			}
 			chars += r
+			groupRunes += itemRunes
 			if set.index != nil && k < len(set.index.units) && set.index.units[k].pending {
 				pending = true
 			}
 			groupSources = append(groupSources, p)
-		}
-		groupRunes := chars + len(groupSources)*48 + 64
-		if headers != nil {
-			groupRunes += utf8.RuneCountInString(pack(headers))
-		}
-		if lead != "" {
-			groupRunes += utf8.RuneCountInString(lead)
 		}
 		blk := plannedGroupBlock{
 			fileRef:  fileRef,
@@ -785,22 +1018,7 @@ func materializeFileBatch(
 		}
 		var headersJSON string
 		for rIdx, p := range blk.sources {
-			item := selectionContext(M{
-				"index":    len(units) + 1,
-				"text":     p.text,
-				"file":     blk.fileRef,
-				"position": p.seg["locator_label"],
-			}, p)
-			if compact {
-				item["ref"] = sourceAlias(gIdx, rIdx)
-			} else {
-				item["group"] = gIdx + 1
-			}
-			if t := tableContext(p); blk.headers != nil && t != nil && sameTableHeaders(blk.headers, &headersJSON, t["headers"]) {
-				ct := merge(M{}, t)
-				delete(ct, "headers")
-				item["table"] = ct
-			}
+			item := buildFileBatchUnitItem(p, len(units)+1, blk.fileRef, blk.headers, &headersJSON, compact, gIdx, rIdx)
 			units = append(units, item)
 			w.sources = append(w.sources, p)
 		}
@@ -837,13 +1055,13 @@ func materializeFileBatch(
 	}
 	w.input = input
 	w.groupEndsJSON = pack(w.groupEnds())
-	inputRunes := utf8.RuneCountInString(pack(w.input))
+	inputRunes := packedRuneCount(w.input)
 	w.inputRunes = inputRunes
 	if computeWindowKey {
 		w.key = pointBatchKey(prompt, w.input, w.sources, model)
 	}
 
-	ruleGroups := packRulesForWindowWithCosts(w, model, prompt, prefixRunes, inputRunes, orderedPoints, pointCosts)
+	ruleGroups := ensureRuleGroupsFit(w, packRulesForWindowWithCosts(w, model, prompt, prefixRunes, inputRunes, orderedPoints, pointCosts), prompt, model)
 	return fileBatch{
 		Index:      batchIndex,
 		Files:      batchFiles,

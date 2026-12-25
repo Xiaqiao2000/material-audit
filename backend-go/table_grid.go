@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"sort"
 	"strconv"
 	"strings"
@@ -302,32 +303,185 @@ func (t *nativeTable) mapping(result M) (tableMapping, error) {
 }
 
 // A non-score classification cannot explain a complete, explicitly named
-// score triple. Reject the contradiction without inferring a scoring layout.
+// score layout with recorded numeric values. Reject the contradiction without
+// inferring a scoring layout or falsely blocking counts, ledgers, or SLAs.
 func (t *nativeTable) hasRecordedScores(headers []int) bool {
-	for _, n := range headers {
-		var item, limit, actual int
-		for _, c := range t.index[n].cells {
+	if t.contract || len(t.rows) < 2 {
+		return false
+	}
+	compactLabel := func(text string) string {
+		return strings.Join(strings.Fields(text), "")
+	}
+	stripScoreUnit := func(s string) string {
+		for _, suffix := range []string{"（分值）", "(分值)", "（分）", "(分)"} {
+			s = strings.TrimSuffix(s, suffix)
+		}
+		return s
+	}
+	isScoreItemHeader := func(raw string) bool {
+		switch stripScoreUnit(raw) {
+		case "指标", "指标名称", "二级指标", "指标细项",
+			"评分指标", "评分项目", "评分项", "评分内容",
+			"考核指标", "考核项目", "考核内容",
+			"考评指标", "考评项目", "考评项", "考评内容",
+			"评价指标", "评价项目", "评价项", "评价内容",
+			"测评指标", "测评项目", "测评项":
+			return true
+		}
+		return false
+	}
+	isScoreLimitHeader := func(raw string) bool {
+		switch raw {
+		case "权重（分值）", "权重(分值)", "权重（分）", "权重(分)":
+			return true
+		}
+		switch stripScoreUnit(raw) {
+		case "满分", "满分值", "分值上限", "上限分", "满额分",
+			"标准分", "标准上限", "最高分", "基准分", "额定分值",
+			"权重分", "指标分值", "分值":
+			return true
+		}
+		return false
+	}
+	isScoreActualHeader := func(raw string) bool {
+		switch stripScoreUnit(raw) {
+		case "实得分", "实际得分", "得分", "实得", "实得分值", "实获分",
+			"最终得分", "本项得分", "评分结果", "打分", "给分",
+			"评定得分", "评定分值", "评价得分", "考核得分", "考评得分",
+			"核定得分", "核定分值", "自评得分", "复核得分", "综合得分", "实评得分":
+			return true
+		}
+		return false
+	}
+	isScoreDeductionHeader := func(raw string) bool {
+		switch stripScoreUnit(raw) {
+		case "扣分", "扣减分", "减分":
+			return true
+		}
+		return false
+	}
+	isScoreTotalLabel := func(raw string) bool {
+		switch stripScoreUnit(raw) {
+		case "总分", "总得分", "得分合计", "评分合计", "考核总分", "综合得分", "实得总分":
+			return true
+		}
+		return false
+	}
+
+	type headerCheck struct {
+		row   int
+		after int
+	}
+	var checks []headerCheck
+	seenCheck := map[headerCheck]bool{}
+	addCheck := func(row, after int) {
+		hc := headerCheck{row: row, after: after}
+		if !seenCheck[hc] {
+			seenCheck[hc] = true
+			checks = append(checks, hc)
+		}
+	}
+	if len(headers) > 0 {
+		lastDeclared := headers[len(headers)-1]
+		for _, n := range headers {
+			addCheck(n, lastDeclared)
+		}
+	}
+	// Independently inspect the leading physical rows of the grid so a model
+	// declaring bogus headers (e.g. headers=[], headers=[2], or headers=[1,3])
+	// cannot mask an explicit recorded-score header row or skip data rows.
+	leadLimit := min(3, len(t.rows)-1)
+	for i := 0; i < leadLimit; i++ {
+		n := t.rows[i].n
+		addCheck(n, n)
+	}
+
+	isSequentialColumnNumberRow := func(r *gridRow, cols ...int) bool {
+		if len(r.cells) < len(cols) {
+			return false
+		}
+		for _, c := range r.cells {
+			v := cellNumber(c)
+			if v == nil || v.Cmp(big.NewRat(int64(c.col), 1)) != 0 {
+				return false
+			}
+		}
+		return true
+	}
+
+	for _, hc := range checks {
+		row := t.index[hc.row]
+		if row == nil {
+			continue
+		}
+		after := hc.after
+		var item, limit, actual, deduction int
+		for _, c := range row.cells {
 			if c.lastCol != c.col {
 				continue
 			}
-			switch strings.Join(strings.Fields(c.text), "") {
-			case "指标", "评分指标", "考核指标", "评价指标", "评分项":
+			raw := compactLabel(c.text)
+			switch {
+			case isScoreItemHeader(raw):
 				item = c.col
-			case "满分", "分值上限":
+			case isScoreLimitHeader(raw):
 				limit = c.col
-			case "实得分", "实际得分":
+			case isScoreActualHeader(raw):
 				actual = c.col
+			case isScoreDeductionHeader(raw):
+				deduction = c.col
 			}
 		}
-		if item == 0 || limit == 0 || actual == 0 {
+		if actual == 0 {
 			continue
 		}
-		for _, r := range t.rows {
-			if r.n <= headers[len(headers)-1] {
-				continue
+		// Rule 1: Explicit (item + limit + actual) triple with numeric limit & actual
+		// (including 0 or negative anomalous limits so abnormal scores are never hidden).
+		if item > 0 && limit > 0 && item != limit && item != actual && limit != actual {
+			for _, r := range t.rows {
+				if r.n <= after || isSequentialColumnNumberRow(r, item, limit, actual) {
+					continue
+				}
+				subject := t.cell(r.n, item)
+				lim := cellNumber(t.cell(r.n, limit))
+				act := cellNumber(t.anchor(r.n, actual))
+				if subject != nil && strings.TrimSpace(subject.text) != "" && lim != nil && act != nil {
+					return true
+				}
 			}
-			if subject := t.cell(r.n, item); subject != nil && subject.text != "" &&
-				cellNumber(t.cell(r.n, limit)) != nil && cellNumber(t.anchor(r.n, actual)) != nil {
+		}
+		// Rule 2: Explicit (item + actual) corroborated by deduction column or score-total row in actual column.
+		if item > 0 && item != actual {
+			hasActualRow := false
+			hasTotalCorroboration := false
+			hasDeductionRow := false
+			for _, r := range t.rows {
+				if r.n <= after || isSequentialColumnNumberRow(r, item, actual) {
+					continue
+				}
+				act := cellNumber(t.anchor(r.n, actual))
+				if act == nil {
+					continue
+				}
+				rowIsTotal := false
+				for _, c := range r.cells {
+					if isScoreTotalLabel(compactLabel(c.text)) {
+						rowIsTotal = true
+						break
+					}
+				}
+				if rowIsTotal {
+					hasTotalCorroboration = true
+					continue
+				}
+				if subject := t.cell(r.n, item); subject != nil && strings.TrimSpace(subject.text) != "" {
+					hasActualRow = true
+					if deduction > 0 && cellNumber(t.cell(r.n, deduction)) != nil {
+						hasDeductionRow = true
+					}
+				}
+			}
+			if hasActualRow && (hasTotalCorroboration || hasDeductionRow) {
 				return true
 			}
 		}

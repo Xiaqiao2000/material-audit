@@ -226,6 +226,12 @@ func (s *Server) requestSynthesis(ctx context.Context, owner string, p, model M,
 		return finding(p, "incomplete", "ai", code, message, "核实原报告与模型状态后，继续综合复核。", nil)
 	}
 	compact := strict && compactReview(input)
+	if layered && len(sources) > 0 {
+		rangeHint := fmt.Sprintf(" 本次 evidence 共 %d 条，citations.index 仅允许 1..%d 之间的不重复整数，切勿误用全局 unit、file 或行号。", len(sources), len(sources))
+		if utf8.RuneCountInString(pack(request.payload))+40 <= synthesisBudget(model, prompt+rangeHint) {
+			prompt += rangeHint
+		}
+	}
 	var reviewID string
 	if strict {
 		reviewID = pointBatchKey(prompt, request.payload, sources, model)[:16]

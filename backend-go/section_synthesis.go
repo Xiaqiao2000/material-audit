@@ -351,15 +351,29 @@ func (s *Server) sectionSynthesis(ctx context.Context, owner string, p M, set ev
 		}
 	}
 	if set.layered {
-		if !mandatoryEvidenceFits(prompt, input, rows, direct, model) {
-			if relaxed := relaxDenseContractDirect(prompt, input, rows, byUnit, direct, comparisonUnits, set, len(parts), model, set.fileBatch); relaxed != nil {
-				direct = relaxed
-			} else {
-				return fail("section_final_too_large", "预检已确认合同、反例等必备原文无法同时容纳。未裁剪证据，未发起无效分段请求。")
+		if set.fileBatch {
+			// For v6 file-batch multi-level synthesis, only fail fast at preflight if
+			// strictly irreducible originals (C conflicts, pending tables/checkboxes,
+			// cross-screen conflicts/ambiguities) already exceed final capacity.
+			// Large non-adverse/checkbox/template sets proceed through verbatim Level-1
+			// sections and lossless Level-2 cluster reduction if needed.
+			irreducible := irreduciblePinnedUnits(rows, byUnit, set)
+			if !irreducibleEvidenceFits(prompt, input, rows, irreducible, model) {
+				stats["synthesis_pinned_conflicts"] = len(irreducible)
+				return fail("section_final_too_large", "预检已确认冲突反例、待核表或跨文件矛盾等不可裁剪必备原文已超出终审容量。未裁剪证据，未发起无效分段请求。")
 			}
-		} else if set.fileBatch && !directEvidenceFits(prompt, input, rows, direct, len(parts), model) {
-			if relaxed := relaxDenseContractDirect(prompt, input, rows, byUnit, direct, comparisonUnits, set, len(parts), model, true); relaxed != nil {
-				direct = relaxed
+			if !directEvidenceFits(prompt, input, rows, direct, len(parts), model) {
+				if relaxed := relaxDenseContractDirect(prompt, input, rows, byUnit, direct, comparisonUnits, set, len(parts), model, true); relaxed != nil {
+					direct = relaxed
+				}
+			}
+		} else {
+			if !mandatoryEvidenceFits(prompt, input, rows, direct, model) {
+				if relaxed := relaxDenseContractDirect(prompt, input, rows, byUnit, direct, comparisonUnits, set, len(parts), model, false); relaxed != nil {
+					direct = relaxed
+				} else {
+					return fail("section_final_too_large", "预检已确认合同、反例等必备原文无法同时容纳。未裁剪证据，未发起无效分段请求。")
+				}
 			}
 		}
 		if progress.plan != nil && !progress.plan(len(parts)) {
@@ -582,6 +596,8 @@ func (s *Server) sectionSynthesis(ctx context.Context, owner string, p M, set ev
 		}
 		feed["citation_indices"] = refs
 	}
+	baseFinalPrompt := prompt
+	baseFinalInput := merge(M{}, input)
 	merge(input, M{"batch_findings": links, "section_findings": feeds, "evidence": evidence, "indirect_units": len(rows) - len(evidence), "omitted_related": 0})
 	prompt += sectionFinalPrompt
 	if len(feeds) > len(parts) {
@@ -596,8 +612,9 @@ func (s *Server) sectionSynthesis(ctx context.Context, owner string, p M, set ev
 		}
 	}
 	request := synthesisRequest{prompt, input, input}
+	finalModel := model
 	if set.layered {
-		request, model = request.planSectionFinal(model)
+		request, finalModel = request.planSectionFinal(model)
 	} else if set.index != nil && !request.fitsFast(model) {
 		origins := request.compactOrigins()
 		request = origins
@@ -613,19 +630,46 @@ func (s *Server) sectionSynthesis(ctx context.Context, owner string, p M, set ev
 			request = origins.shareClauses()
 		}
 	}
-	if !request.fitsFast(model) {
+	if !request.fitsFast(finalModel) && set.layered && set.fileBatch {
+		irreducible := irreduciblePinnedUnits(rows, byUnit, set)
+		stage1C, stage1U := collectExplicitAdverseUnits(batches, byUnit)
+		for u := range stage1C {
+			irreducible[u] = true
+		}
+		reduced := s.runMultiLevelLayeredReduce(
+			ctx, owner, p, set, model, batches, baseFinalPrompt, baseFinalInput,
+			rows, byUnit, direct, feeds, irreducible, stage1U, active, progress,
+		)
+		if reduced.levels > 0 {
+			stats["synthesis_reduce_levels"] = reduced.levels
+			stats["synthesis_reduce_clusters"] = reduced.clusters
+		}
+		if reduced.errCode != "" {
+			return fail(reduced.errCode, reduced.errMsg)
+		}
+		request = reduced.request
+		finalModel = reduced.model
+		sources = reduced.sources
+		conflicts = reduced.conflicts
+		evidence = maps(request.input["evidence"])
+	}
+	if !request.fitsFast(finalModel) {
 		return fail("section_final_too_large", "分段核对完成，但全部分段事实和关键原文仍超出综合容量。未丢弃证据或作最终判断。")
 	}
 	if ctx.Err() != nil || auditModelStopped(ctx) {
 		return fail("section_receipt_invalid", "审核已停止。")
 	}
 	stats["synthesis_direct_units"] = len(evidence)
-	row := s.requestSynthesis(ctx, owner, p, model, request, sources, conflicts, active)
+	row := s.requestSynthesis(ctx, owner, p, finalModel, request, sources, conflicts, active)
 	if set.layered {
-		recordLayeredResult(row, model, len(rows), len(evidence))
+		recordLayeredResult(row, finalModel, len(rows), len(evidence))
 	}
 	if pointFinished(row) {
-		row["reason_detail"] = str(row, "reason_detail") + fmt.Sprintf("\n【分段综合】分 %d 段核对 %d 个原片。最终综合对照各段事实、批次意见和 %d 个直接附入的原片。", len(parts), len(rows), len(evidence))
+		if levels := num(stats, "synthesis_reduce_levels", 0); levels > 0 {
+			row["reason_detail"] = str(row, "reason_detail") + fmt.Sprintf("\n【多级分段综合】分 %d 段核对 %d 个原片，经 %d 级 %d 簇无损归并后，最终综合对照各簇事实、批次意见和 %d 个直接附入的原片。", len(parts), len(rows), levels, num(stats, "synthesis_reduce_clusters", 0), len(evidence))
+		} else {
+			row["reason_detail"] = str(row, "reason_detail") + fmt.Sprintf("\n【分段综合】分 %d 段核对 %d 个原片。最终综合对照各段事实、批次意见和 %d 个直接附入的原片。", len(parts), len(rows), len(evidence))
+		}
 		if str(row, "diagnostic_code") == "unresolved_group_evidence" || str(row, "verdict") == "doubt" {
 			stats["synthesis_review_required"] = true
 		}
@@ -664,18 +708,28 @@ func directEvidenceFits(prompt string, input M, rows []M, direct map[int]bool, p
 // and supplement contract anchors remain pinned directly whenever they fit.
 func relaxDenseContractDirect(prompt string, input M, rows []M, byUnit map[int]M, direct, comparisonUnits map[int]bool, set evidenceSet, partCount int, model M, checkFullDirect bool) map[int]bool {
 	crossPinned := map[int]bool{}
+	pinCrossContract := func(u int) {
+		if u >= 1 && u <= len(set.reviewFacts) && set.reviewFacts[u-1].original.contract {
+			crossPinned[u] = true
+		}
+	}
 	if set.crossScreen != nil {
 		for _, open := range set.crossScreen.Obligations.UnmatchedOpen {
-			if open.RefType == "contract_obligation" && open.Unit > 0 {
-				crossPinned[open.Unit] = true
+			if open.RefType == "contract_obligation" {
+				pinCrossContract(open.Unit)
 			}
 		}
 		for _, list := range [][]crossBridge{set.crossScreen.Obligations.Conflicts, set.crossScreen.Obligations.AmbiguousBridges} {
 			for _, br := range list {
+				pinCrossContract(br.Source.Unit)
+				if br.Target != nil {
+					pinCrossContract(br.Target.Unit)
+				}
 				for _, u := range br.Chain {
-					if u.Unit >= 1 && u.Unit <= len(set.reviewFacts) && set.reviewFacts[u.Unit-1].original.contract {
-						crossPinned[u.Unit] = true
-					}
+					pinCrossContract(u.Unit)
+				}
+				for _, h := range br.Hops {
+					pinCrossContract(h.Unit)
 				}
 			}
 		}
@@ -688,39 +742,42 @@ func relaxDenseContractDirect(prompt string, input M, rows []M, byUnit map[int]M
 		for _, u := range set.ledger.SupplementUnits {
 			ledgerPinned[u] = true
 		}
+		for _, cc := range set.ledger.Confirmed {
+			if cc.Unit > 0 {
+				ledgerPinned[cc.Unit] = true
+			}
+		}
+		for u := range set.ledger.ambiguousSuppUnits {
+			ledgerPinned[u] = true
+		}
 	}
-	mustPinContract := func(n int, r M, includeLedger bool) bool {
-		if flag(r, "conflict") || flag(r, "uncertain") || flag(r, "scope_only") ||
+	mustPinContract := func(n int, r M) bool {
+		return flag(r, "conflict") || flag(r, "uncertain") || flag(r, "scope_only") ||
 			flag(r, "table_pending") || hasSectionSelectionsFast(r) ||
 			selectionSequence(set.reviewFacts[n-1].original) != "" ||
-			comparisonUnits[n] || crossPinned[n] {
-			return true
-		}
-		return includeLedger && ledgerPinned[n]
+			comparisonUnits[n] || crossPinned[n] || ledgerPinned[n]
 	}
-	for _, includeLedger := range []bool{true, false} {
-		candidate := map[int]bool{}
-		for n := range direct {
-			r := byUnit[n]
-			if r == nil {
-				continue
-			}
-			if !flag(r, "contract") || mustPinContract(n, r, includeLedger) {
-				candidate[n] = true
-			}
-		}
-		if len(candidate) >= len(direct) {
+	candidate := map[int]bool{}
+	for n := range direct {
+		r := byUnit[n]
+		if r == nil {
 			continue
 		}
-		var fits bool
-		if checkFullDirect {
-			fits = directEvidenceFits(prompt, input, rows, candidate, partCount, model)
-		} else {
-			fits = mandatoryEvidenceFits(prompt, input, rows, candidate, model)
+		if !flag(r, "contract") || mustPinContract(n, r) {
+			candidate[n] = true
 		}
-		if fits {
-			return candidate
-		}
+	}
+	if len(candidate) >= len(direct) {
+		return nil
+	}
+	var fits bool
+	if checkFullDirect {
+		fits = directEvidenceFits(prompt, input, rows, candidate, partCount, model)
+	} else {
+		fits = mandatoryEvidenceFits(prompt, input, rows, candidate, model)
+	}
+	if fits {
+		return candidate
 	}
 	return nil
 }

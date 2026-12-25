@@ -220,6 +220,9 @@ func strictDigest(batches []M, row M) string {
 	}
 	if num(row, "synthesis_protocol", 0) == 3 {
 		prompt += layeredPrompt + directBatchPrompt + ledgerPrompt + layeredSectionPrompt + layeredFinalPrompt + sectionRepairPrompt + clausePrompt
+		if num(row, "synthesis_reduce_levels", 0) > 0 {
+			prompt += layeredReducePrompt + layeredReduceFinalPrompt
+		}
 	}
 	if num(row, "synthesis_sections", 0) > 0 {
 		prompt += sectionPrompt + sectionFinalPrompt
@@ -496,25 +499,28 @@ func hydrateAuditFromTempStore(ctx context.Context, store tempArtifactStore, own
 				info = M{}
 				cov["rule_review"] = info
 			}
-			if cmCov := object(art.Payload["cross_material_coverage"]); cmCov != nil {
-				curState := str(cov, "cross_material_state")
-				if curState == "" || curState == "pending" || curState == "running" {
-					cov["cross_material"] = cmCov
-					if st := str(art.Payload, "cross_material_state"); st != "" {
-						cov["cross_material_state"] = st
-						info["cross_material_state"] = st
-					}
-					changed = true
+			curState := str(cov, "cross_material_state")
+			stage2Pending := curState == "" || curState == "pending" || curState == "running"
+			if cmCov := object(art.Payload["cross_material_coverage"]); cmCov != nil && stage2Pending {
+				cov["cross_material"] = cmCov
+				if st := str(art.Payload, "cross_material_state"); st != "" {
+					cov["cross_material_state"] = st
+					info["cross_material_state"] = st
 				}
-			}
-			if fbd := num(art.Payload, "file_batches_done", 0); fbd > 0 {
-				cov["file_batches_done"] = fbd
-				info["file_batches_done"] = fbd
 				changed = true
 			}
-			if fbt := num(art.Payload, "file_batches_total", 0); fbt > 0 {
+			if fbt := num(art.Payload, "file_batches_total", 0); fbt > 0 && (cov["file_batches_total"] == nil || stage2Pending) {
 				cov["file_batches_total"] = fbt
 				info["file_batches_total"] = fbt
+				changed = true
+			}
+			if _, hasDone := art.Payload["file_batches_done"]; hasDone && (cov["file_batches_done"] == nil || stage2Pending) {
+				fbd := max(0, num(art.Payload, "file_batches_done", 0))
+				if fbt := num(cov, "file_batches_total", 0); fbt > 0 && fbd > fbt {
+					fbd = fbt
+				}
+				cov["file_batches_done"] = fbd
+				info["file_batches_done"] = fbd
 				changed = true
 			}
 		case strings.HasPrefix(art.Name, "fb_result:"):
@@ -2174,15 +2180,6 @@ func (r *strictRun) runStage2CrossScreen() {
 	r.cov["cross_material_state"] = cmState
 	r.cov["cross_material"] = cmCoverage
 	r.info["cross_material_state"] = cmState
-	if cs != nil {
-		r.queueTemp("stage2_cross_screen", merge(crossScreenSummary(*cs), M{
-			"resume_root_id":          r.resumeRootID,
-			"cross_material_state":    cmState,
-			"cross_material_coverage": cmCoverage,
-			"file_batches_done":       len(r.windows),
-			"file_batches_total":      len(r.windows),
-		}))
-	}
 	r.stage2Done = true
 
 	// On retry/resume, revalidate BOTH unselected points' inherited
@@ -2214,6 +2211,24 @@ func (r *strictRun) runStage2CrossScreen() {
 				r.acceptSynthesis(i, merge(M{}, old), batches)
 			}
 		}
+	}
+
+	// Record exact verified-complete window count (never len(r.windows) blindly)
+	// AFTER retry/resume revalidation so stage2_cross_screen never inflates
+	// file_batches_done on failed, partial, or invalidated runs.
+	doneBatches := r.countDoneFileBatches()
+	r.cov["file_batches_done"] = doneBatches
+	r.cov["file_batches_total"] = len(r.windows)
+	r.info["file_batches_done"] = doneBatches
+	r.info["file_batches_total"] = len(r.windows)
+	if cs != nil {
+		r.queueTemp("stage2_cross_screen", merge(crossScreenSummary(*cs), M{
+			"resume_root_id":          r.resumeRootID,
+			"cross_material_state":    cmState,
+			"cross_material_coverage": cmCoverage,
+			"file_batches_done":       doneBatches,
+			"file_batches_total":      len(r.windows),
+		}))
 	}
 }
 

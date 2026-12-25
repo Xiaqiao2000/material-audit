@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -833,4 +835,547 @@ func TestIndexedScoreColumnRepair(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTable10NumericColOmissionAndCounterexamples(t *testing.T) {
+	makeRow := func(file M, tid string, rowNum int, cols []string) passage {
+		var parts []string
+		var cells []M
+		off := 0
+		for i, txt := range cols {
+			if txt == "" {
+				continue
+			}
+			if len(parts) > 0 {
+				parts = append(parts, " | ")
+				off += 3
+			}
+			parts = append(parts, txt)
+			start := off
+			off += len([]rune(txt))
+			cells = append(cells, M{"column": i + 1, "start": start, "end": off})
+		}
+		text := strings.Join(parts, "")
+		grid := M{"id": tid, "width": len(cols), "row": rowNum, "cells": cells}
+		meta := M{"row": rowNum, "table": grid}
+		seg := M{
+			"id":            fmt.Sprintf("%s-r%d", tid, rowNum),
+			"text":          text,
+			"locator_label": fmt.Sprintf("表1第%d行", rowNum),
+			"locator_type":  "docx_table_row",
+			"locator_meta":  meta,
+		}
+		return passage{file: file, seg: seg, text: text}
+	}
+
+	// 1. Synthetic reproduction of Table 10 shape:
+	//    row 1 header + 19 physical data rows across row numbers 1..21 (missing rows 8 & 15),
+	//    col 1 = serial (numeric), col 5 = count ("次数", 14 pure numeric cells + 5 non-numeric/blank), non-score ledger.
+	buildTable10Shape := func(t *testing.T) (evidenceSet, *nativeTable) {
+		t.Helper()
+		file := M{"id": "f-t10", "name": "合成服务清单.docx", "parse_version_id": "pv-t10"}
+		set := evidenceSet{files: []M{file}}
+		set.passages = append(set.passages, makeRow(file, "tbl-10", 1, []string{"序号", "服务类别", "服务内容", "执行状态", "次数"}))
+		numCount := 0
+		dataRows := 0
+		for r := 2; r <= 21; r++ {
+			if r == 8 {
+				continue // 1 gap row -> 19 physical data rows across 2..21 (20 rows total incl. row 1 header)
+			}
+			dataRows++
+			col5 := "待补充"
+			if numCount < 14 {
+				numCount++
+				col5 = strconv.Itoa((numCount % 4) + 1)
+			}
+			set.passages = append(set.passages, makeRow(file, "tbl-10", r, []string{
+				strconv.Itoa(dataRows), "例行维护", fmt.Sprintf("合成巡检项%d", dataRows), "已完成", col5,
+			}))
+		}
+		tabs := nativeTables(set)
+		if len(tabs) != 1 || len(tabs[0].rows) != 20 {
+			t.Fatalf("unexpected synthetic table10 rows: tabs=%d rows=%d", len(tabs), len(tabs[0].rows))
+		}
+		if pack(tabs[0].numberColumns()) != "[1,5]" {
+			t.Fatalf("expected numeric_columns=[1,5], got %v", tabs[0].numberColumns())
+		}
+		return set, tabs[0]
+	}
+
+	for _, retryFixes := range []bool{true, false} {
+		name := "table10_count_col_retry_recovers"
+		if !retryFixes {
+			name = "table10_count_col_still_omitted_stays_pending"
+		}
+		t.Run(name, func(t *testing.T) {
+			set, _ := buildTable10Shape(t)
+			var calls atomic.Int32
+			var seenPrompts []string
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req M
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				msg := maps(req["messages"])
+				prompt := str(msg[0], "content")
+				seenPrompts = append(seenPrompts, prompt)
+				in := unpack(str(msg[len(msg)-1], "content"))
+				c := calls.Add(1)
+				// Ensure zero untrusted cell text ever leaks into system prompt.
+				if strings.Contains(prompt, "合成巡检项") || strings.Contains(prompt, "待补充") {
+					t.Error("untrusted cell text leaked into system prompt")
+				}
+				aux := []int{1} // omits col 5!
+				if c == 2 && retryFixes {
+					aux = []int{1, 5}
+				}
+				reply := M{
+					"batch_id":              in["batch_id"],
+					"kind":                  "ledger",
+					"headers":               []int{1},
+					"other_numeric_columns": aux,
+					"reason":                "合成服务次数清单",
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(M{"choices": []M{{"finish_reason": "stop", "message": M{"content": pack(reply)}}}})
+			}))
+			defer gateway.Close()
+
+			s := &Server{runtime: newRuntimeLog(t.TempDir()), key: make([]byte, 32)}
+			model := textModelForRun(s.composeModel("team", Entity{}, M{"url": gateway.URL, "model_id": "m", "api_key": uid(), "context_window": 32768, "text_protocol": textStandard, "max_retries": 1}))
+			run := tableRun{server: s, op: Operation{ID: uid(), OwnerID: "team", Type: "audit"}, body: M{"review_version": compactReviewVersion}, model: model}
+			if !run.prepare(context.Background(), set) || calls.Load() != 2 {
+				t.Fatalf("expected 2 calls (initial + 1 retry), got %d", calls.Load())
+			}
+			// Initial prompt must include explicit other_numeric_columns schema & frozen numeric_columns=[1,5].
+			if !strings.Contains(seenPrompts[0], `"other_numeric_columns"`) || !strings.Contains(seenPrompts[0], "numeric_columns=[1,5]") {
+				t.Fatalf("initial prompt missing explicit other_numeric_columns or numeric_columns=[1,5]: %s", seenPrompts[0])
+			}
+			// Retry prompt must name unmapped [5], full [1,5], and all 3 legitimate choices (score / uncertain / full copy).
+			if !strings.Contains(seenPrompts[1], "[5]") || !strings.Contains(seenPrompts[1], "[1,5]") ||
+				!strings.Contains(seenPrompts[1], `kind="score"`) || !strings.Contains(seenPrompts[1], `kind="uncertain"`) {
+				t.Fatalf("retry prompt missing targeted structural guidance: %s", seenPrompts[1])
+			}
+			rep := run.reports[0]
+			if retryFixes {
+				if str(rep, "state") != "complete" || pack(rep["other_numeric_columns"]) != "[1,5]" {
+					t.Fatalf("expected recovered ledger with [1,5], got state=%s aux=%v", str(rep, "state"), rep["other_numeric_columns"])
+				}
+			} else {
+				if str(rep, "state") != "pending" || len(run.checks) != 0 {
+					t.Fatalf("omitted col 5 must NOT be silently auto-filled: state=%s checks=%d", str(rep, "state"), len(run.checks))
+				}
+			}
+		})
+	}
+
+	// 2. Counterexample 1: Real score column (non-standard header) misclassified as ledger omitting col 5 -> MUST reject!
+	t.Run("counterexample_score_col_misclassified_as_ledger", func(t *testing.T) {
+		file := M{"id": "f-ce-score", "name": "合成评定.docx", "parse_version_id": "pv-ce1"}
+		set := evidenceSet{files: []M{file}}
+		set.passages = append(set.passages,
+			makeRow(file, "tbl-ce1", 1, []string{"序号", "考评项", "说明", "标准上限", "评定分值"}),
+			makeRow(file, "tbl-ce1", 2, []string{"1", "响应时效", "按期完成", "20", "18"}),
+			makeRow(file, "tbl-ce1", 3, []string{"2", "文档规范", "齐全无误", "30", "28"}),
+		)
+		tab := nativeTables(set)[0]
+		_, err := tab.mapping(M{"kind": "ledger", "headers": []int{1}, "other_numeric_columns": []int{1}, "reason": "误判非计分"})
+		_, code, _ := validationDetail(err)
+		if code != "table_unmapped_numeric_cols" {
+			t.Fatalf("score cols [4,5] omitted under ledger must be rejected, got code=%q err=%v", code, err)
+		}
+		hint := tableColumnRetryHint(err, "ledger", tab.numberColumns())
+		if !strings.Contains(hint.Error(), "[4,5]") || !strings.Contains(hint.Error(), `kind="score"`) {
+			t.Fatalf("hint must prompt re-checking score cols [4,5]: %v", hint)
+		}
+	})
+
+	// 3. Counterexample 2: Side-by-side parallel score groups ("并排列") with second group omitted -> MUST reject!
+	t.Run("counterexample_parallel_score_group_omitted", func(t *testing.T) {
+		file := M{"id": "f-ce-par", "name": "合成并排评分.docx", "parse_version_id": "pv-ce2"}
+		set := evidenceSet{files: []M{file}}
+		set.passages = append(set.passages,
+			makeRow(file, "tbl-ce2", 1, []string{"序号", "左指标", "左满分", "左实得", "右指标", "右满分", "右实得"}),
+			makeRow(file, "tbl-ce2", 2, []string{"1", "项A", "10", "9", "项B", "10", "8"}),
+			makeRow(file, "tbl-ce2", 3, []string{"2", "项C", "10", "10", "项D", "10", "7"}),
+		)
+		tab := nativeTables(set)[0]
+		_, err := tab.mapping(M{
+			"kind": "score", "headers": []int{1}, "calculation": "sum", "total": []int{},
+			"groups":                []M{{"item": 2, "limit": 3, "actual": 4, "rows": []int{2, 3}}},
+			"other_numeric_columns": []int{1},
+			"reason":                "仅映射左侧组",
+		})
+		_, code, _ := validationDetail(err)
+		if code != "table_unmapped_numeric_cols" {
+			t.Fatalf("omitted parallel group cols [6,7] must be rejected, got code=%q err=%v", code, err)
+		}
+		var detail *tableValidationError
+		if !errors.As(err, &detail) || pack(detail.unmapped) != "[6,7]" {
+			t.Fatalf("expected unmapped=[6,7], got %+v", detail)
+		}
+	})
+
+	// 4. Counterexample 3: Ambiguous numeric column ("不明列") -> MUST reject omission; uncertain stays uncached/pending!
+	t.Run("counterexample_ambiguous_numeric_col", func(t *testing.T) {
+		file := M{"id": "f-ce-amb", "name": "合成不明列.docx", "parse_version_id": "pv-ce3"}
+		set := evidenceSet{files: []M{file}}
+		set.passages = append(set.passages,
+			makeRow(file, "tbl-ce3", 1, []string{"序号", "模块", "说明", "状态", "数值"}),
+			makeRow(file, "tbl-ce3", 2, []string{"1", "核心网", "核查记录", "正常", "95"}),
+			makeRow(file, "tbl-ce3", 3, []string{"2", "安全域", "核查记录", "正常", "88"}),
+		)
+		tab := nativeTables(set)[0]
+		_, err := tab.mapping(M{"kind": "form", "headers": []int{1}, "other_numeric_columns": []int{1}, "reason": "表单"})
+		_, code, _ := validationDetail(err)
+		if code != "table_unmapped_numeric_cols" {
+			t.Fatalf("ambiguous col 5 omitted under form must be rejected, got code=%q", code)
+		}
+		// Explicit uncertain passes mapping schema so downstream marks the table pending for manual review.
+		m, err := tab.mapping(M{"kind": "uncertain", "headers": []int{1}, "reason": "第5列数值用途不明"})
+		if err != nil || m.Kind != "uncertain" {
+			t.Fatalf("explicit uncertain should be accepted as pending marker, got kind=%q err=%v", m.Kind, err)
+		}
+	})
+
+	// 5. Exact 19-row Table 10 shape (rows 1..18 + 21, numeric_columns=[5] only, 14 pure numbers).
+	for _, retryFixes := range []bool{true, false} {
+		name := "table10_exact_19row_col5_only_retry_recovers"
+		if !retryFixes {
+			name = "table10_exact_19row_col5_only_still_omitted_stays_pending"
+		}
+		t.Run(name, func(t *testing.T) {
+			file := M{"id": "f-t10-exact", "name": "合成服务清单精确形态.docx", "parse_version_id": "pv-t10e"}
+			set := evidenceSet{files: []M{file}}
+			set.passages = append(set.passages, makeRow(file, "tbl-10e", 1, []string{"编号", "服务类别", "服务内容", "执行状态", "次数"}))
+			numCount := 0
+			dataRows := 0
+			for r := 2; r <= 21; r++ {
+				if r == 19 || r == 20 {
+					continue // 18 data rows + header = 19 physical rows across 1..21
+				}
+				dataRows++
+				col5 := "待补充"
+				if r <= 18 && r != 7 && r != 13 && r != 15 {
+					numCount++
+					col5 = strconv.Itoa((numCount % 4) + 1)
+				}
+				set.passages = append(set.passages, makeRow(file, "tbl-10e", r, []string{
+					fmt.Sprintf("项目-%d号", dataRows), "例行维护", fmt.Sprintf("合成巡检项%d", dataRows), "已完成", col5,
+				}))
+			}
+			tabs := nativeTables(set)
+			if len(tabs) != 1 || len(tabs[0].rows) != 19 || pack(tabs[0].numberColumns()) != "[5]" || numCount != 14 {
+				t.Fatalf("unexpected exact table10 shape: tabs=%d rows=%d nums=%v numCount=%d", len(tabs), len(tabs[0].rows), tabs[0].numberColumns(), numCount)
+			}
+			var calls atomic.Int32
+			var seenPrompts []string
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req M
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				msg := maps(req["messages"])
+				prompt := str(msg[0], "content")
+				seenPrompts = append(seenPrompts, prompt)
+				in := unpack(str(msg[len(msg)-1], "content"))
+				c := calls.Add(1)
+				aux := []int{}
+				if c == 2 && retryFixes {
+					aux = []int{5}
+				}
+				reply := M{"batch_id": in["batch_id"], "kind": "checklist", "headers": []int{1}, "other_numeric_columns": aux, "reason": "合成次数清单"}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(M{"choices": []M{{"finish_reason": "stop", "message": M{"content": pack(reply)}}}})
+			}))
+			defer gateway.Close()
+			s := &Server{runtime: newRuntimeLog(t.TempDir()), key: make([]byte, 32)}
+			model := textModelForRun(s.composeModel("team", Entity{}, M{"url": gateway.URL, "model_id": "m", "api_key": uid(), "context_window": 32768, "text_protocol": textStandard, "max_retries": 1}))
+			run := tableRun{server: s, op: Operation{ID: uid(), OwnerID: "team", Type: "audit"}, body: M{"review_version": compactReviewVersion}, model: model}
+			if !run.prepare(context.Background(), set) || calls.Load() != 2 {
+				t.Fatalf("expected 2 calls, got %d", calls.Load())
+			}
+			if !strings.Contains(seenPrompts[0], "numeric_columns=[5]") || !strings.Contains(seenPrompts[1], "[5]") {
+				t.Fatalf("prompts missing exact [5] reference")
+			}
+			rep := run.reports[0]
+			if retryFixes {
+				if str(rep, "state") != "complete" || pack(rep["other_numeric_columns"]) != "[5]" {
+					t.Fatalf("expected complete with [5], got state=%s aux=%v", str(rep, "state"), rep["other_numeric_columns"])
+				}
+			} else if str(rep, "state") != "pending" || len(run.checks) != 0 {
+				t.Fatalf("expected pending when col 5 still omitted, got state=%s checks=%d", str(rep, "state"), len(run.checks))
+			}
+		})
+	}
+
+	// 6. Edge Case 1: Score table where ALL numeric cols are misdeclared as other_numeric_columns under non-score -> MUST reject!
+	t.Run("score_cols_all_declared_as_aux_must_reject", func(t *testing.T) {
+		scoreCases := []struct {
+			name string
+			rows [][]string
+			aux  []int
+		}{
+			{
+				name: "nonstandard_score_triple_f_ce_score",
+				rows: [][]string{
+					{"序号", "考评项", "说明", "标准上限", "评定分值"},
+					{"1", "响应时效", "按期完成", "20", "18"},
+					{"2", "文档规范", "齐全无误", "30", "28"},
+				},
+				aux: []int{1, 4, 5},
+			},
+			{
+				name: "item_actual_with_score_total_row",
+				rows: [][]string{
+					{"序号", "考评指标", "核查情况", "考核得分（分）"},
+					{"1", "现场巡检", "按期执行", "45"},
+					{"2", "应急演练", "完成演练", "47"},
+					{"", "总分", "", "92"},
+				},
+				aux: []int{1, 4},
+			},
+			{
+				name: "item_deduction_actual",
+				rows: [][]string{
+					{"序号", "评分项", "扣分", "得分"},
+					{"1", "系统巡检", "2", "18"},
+					{"2", "备份核验", "0", "20"},
+				},
+				aux: []int{1, 3, 4},
+			},
+		}
+		for _, tc := range scoreCases {
+			t.Run(tc.name, func(t *testing.T) {
+				file := M{"id": "f-" + tc.name, "name": "合成表.docx", "parse_version_id": "pv-" + tc.name}
+				set := evidenceSet{files: []M{file}}
+				for ri, cols := range tc.rows {
+					set.passages = append(set.passages, makeRow(file, "tbl-"+tc.name, ri+1, cols))
+				}
+				tab := nativeTables(set)[0]
+				_, err := tab.mapping(M{"kind": "ledger", "headers": []int{1}, "other_numeric_columns": tc.aux, "reason": "误归非计分"})
+				_, code, _ := validationDetail(err)
+				if code != "table_score_header_conflict" {
+					t.Fatalf("%s: expected table_score_header_conflict when misclassified as ledger, got code=%q err=%v", tc.name, code, err)
+				}
+				// Explicit uncertain must still be allowed so unresolved tables stay pending instead of guessing scores.
+				m, err := tab.mapping(M{"kind": "uncertain", "headers": []int{1}, "reason": "无法确认计分口径"})
+				if err != nil || m.Kind != "uncertain" {
+					t.Fatalf("%s: uncertain fallback should remain allowed, got kind=%q err=%v", tc.name, m.Kind, err)
+				}
+			})
+		}
+	})
+
+	// 7. Non-score counterexamples MUST NOT be falsely blocked by hasRecordedScores!
+	t.Run("non_score_counterexamples_never_false_blocked", func(t *testing.T) {
+		nonScoreCases := []struct {
+			name     string
+			contract bool
+			kind     string
+			rows     [][]string
+		}{
+			{
+				name: "service_count_ledger",
+				kind: "ledger",
+				rows: [][]string{
+					{"序号", "服务类别", "服务内容", "执行状态", "次数"},
+					{"1", "例行维护", "主机巡检", "已完成", "12"},
+					{"2", "例行维护", "安全扫描", "已完成", "6"},
+				},
+			},
+			{
+				name: "sla_threshold_and_actual_value",
+				kind: "ledger",
+				rows: [][]string{
+					{"序号", "指标", "阈值上限", "实际值", "数量"},
+					{"1", "CPU利用率", "80", "42", "3"},
+					{"2", "内存利用率", "85", "51", "3"},
+				},
+			},
+			{
+				name: "headers_containing_fen_character_non_score",
+				kind: "form",
+				rows: [][]string{
+					{"序号", "分类", "分析项", "分辨率", "分钟", "分项次数", "分配数量"},
+					{"1", "网络", "链路监测", "1080", "30", "4", "2"},
+					{"2", "存储", "容量分析", "720", "15", "2", "1"},
+				},
+			},
+			{
+				name:     "contract_scoring_rubric_not_delivery_score",
+				contract: true,
+				kind:     "form",
+				rows: [][]string{
+					{"序号", "考评项", "说明", "标准上限", "评定分值"},
+					{"1", "响应时效", "合同评分标准样例", "20", "18"},
+					{"2", "文档规范", "合同评分标准样例", "30", "28"},
+				},
+			},
+			{
+				name: "plain_service_quantity_summary_with_total",
+				kind: "ledger",
+				rows: [][]string{
+					{"序号", "事项", "计划次数", "完成次数"},
+					{"1", "月度巡检", "12", "12"},
+					{"", "合计", "12", "12"},
+				},
+			},
+		}
+		for _, tc := range nonScoreCases {
+			t.Run(tc.name, func(t *testing.T) {
+				file := M{"id": "f-" + tc.name, "name": "合成非计分.docx", "parse_version_id": "pv-" + tc.name}
+				set := evidenceSet{}
+				if tc.contract {
+					set.contracts = []M{file}
+				} else {
+					set.files = []M{file}
+				}
+				for ri, cols := range tc.rows {
+					p := makeRow(file, "tbl-"+tc.name, ri+1, cols)
+					p.contract = tc.contract
+					set.passages = append(set.passages, p)
+				}
+				tab := nativeTables(set)[0]
+				m, err := tab.mapping(M{
+					"kind":                  tc.kind,
+					"headers":               []int{1},
+					"other_numeric_columns": tab.numberColumns(),
+					"reason":                "合成非计分表",
+				})
+				if err != nil {
+					t.Fatalf("%s: non-score table was falsely blocked: %v", tc.name, err)
+				}
+				rep := M{}
+				if err := tab.applyMapping(rep, m); err != nil || str(rep, "state") != "complete" {
+					t.Fatalf("%s: expected complete non-score mapping, got state=%s err=%v", tc.name, str(rep, "state"), err)
+				}
+			})
+		}
+	})
+
+	// 8. Edge Case 2: Wide tables (>16 numeric columns) must NEVER call a truncated 16-col slice "全部"!
+	t.Run("wide_table_20_and_80_cols_never_truncate_as_all", func(t *testing.T) {
+		cols20 := make([]int, 20)
+		for i := range cols20 {
+			cols20[i] = i + 1
+		}
+		model := M{"context_window": 65536, "max_tokens": 32768}
+		prompt20 := tableReplyPrompt("table_mapping", tableJob{prompt: tablePrompt, input: M{"numeric_columns": cols20}}, model)
+		if !strings.Contains(prompt20, pack(cols20)) || strings.Contains(prompt20, "全部 "+pack(cols20[:16])) {
+			t.Fatalf("20-col prompt must include full numeric_columns and never truncate as all: %s", prompt20)
+		}
+		err20 := &tableValidationError{
+			validationIssue: invalidResult("validation_failed", "table_unmapped_numeric_cols", "未映射", ""),
+			unmapped:        []int{17, 18, 19, 20},
+		}
+		hint20 := tableColumnRetryHint(err20, "ledger", cols20).Error()
+		if !strings.Contains(hint20, pack(cols20)) || !strings.Contains(hint20, "[17,18,19,20]") || strings.Contains(hint20, "全部 "+pack(cols20[:16])) {
+			t.Fatalf("20-col retry hint must include full 20 cols and [17,18,19,20]: %s", hint20)
+		}
+
+		// Extreme 80-col wide table: must refer to input JSON's complete numeric_columns rather than truncating as "全部".
+		cols80 := make([]int, 80)
+		for i := range cols80 {
+			cols80[i] = i + 1
+		}
+		prompt80 := tableReplyPrompt("table_mapping", tableJob{prompt: tablePrompt, input: M{"numeric_columns": cols80}}, model)
+		if strings.Contains(prompt80, "全部 "+pack(cols80[:16])) || !strings.Contains(prompt80, "全部 80 个 numeric_columns") {
+			t.Fatalf("80-col prompt must refer back to complete 80-col input JSON: %s", prompt80)
+		}
+		err80 := &tableValidationError{
+			validationIssue: invalidResult("validation_failed", "table_unmapped_numeric_cols", "未映射", ""),
+			unmapped:        cols80[40:],
+		}
+		hint80 := tableColumnRetryHint(err80, "ledger", cols80).Error()
+		if strings.Contains(hint80, "全部 "+pack(cols80[:16])) || !strings.Contains(hint80, "输入 JSON 中的全部 80 个 numeric_columns") || !strings.Contains(hint80, "共 40 列") {
+			t.Fatalf("80-col retry hint must refer back to input JSON without labeling truncated list as all: %s", hint80)
+		}
+	})
+
+	// 9. Codex QA boundaries: zero/negative limits, headers=[], 权重（分值） vs plain percentage 权重, and headerless non-score data.
+	t.Run("score_anomalous_limits_noheaders_weight_and_controls", func(t *testing.T) {
+		cases := []struct {
+			tag     string
+			rows    [][]string
+			headers []int
+			expect  bool // true = MUST reject as table_score_header_conflict
+		}{
+			{
+				tag:     "zero_limit_anomalous_score",
+				rows:    [][]string{{"序号", "指标", "说明", "满分", "实得分"}, {"1", "到场时效", "按期执行", "0", "2"}, {"2", "服务质量", "齐备", "0", "2"}},
+				headers: []int{1},
+				expect:  true,
+			},
+			{
+				tag:     "neg_limit_anomalous_score",
+				rows:    [][]string{{"序号", "评分指标", "说明", "满分", "实得分"}, {"1", "到场时效", "按期执行", "-5", "3"}, {"2", "服务质量", "齐备", "-5", "3"}},
+				headers: []int{1},
+				expect:  true,
+			},
+			{
+				tag:     "regular_zero_actual_score",
+				rows:    [][]string{{"序号", "指标", "说明", "满分", "实得分"}, {"1", "到场时效", "按期执行", "10", "0"}, {"2", "服务质量", "齐备", "10", "0"}},
+				headers: []int{1},
+				expect:  true,
+			},
+			{
+				tag:     "noheaders_explicit_score_grid",
+				rows:    [][]string{{"序号", "考评项", "说明", "标准上限", "评定分值"}, {"1", "到场时效", "按期执行", "10", "8"}, {"2", "服务质量", "齐备", "10", "8"}},
+				headers: []int{},
+				expect:  true,
+			},
+			{
+				tag:     "weight_score_cap_header",
+				rows:    [][]string{{"序号", "考评项", "说明", "权重（分值）", "实得分"}, {"1", "到场时效", "按期执行", "20", "19"}, {"2", "服务质量", "齐备", "20", "19"}},
+				headers: []int{1},
+				expect:  true,
+			},
+			{
+				tag:     "non_score_count_col_with_standard_cap",
+				rows:    [][]string{{"序号", "指标", "说明", "标准上限", "次数"}, {"1", "到场时效", "按期执行", "20", "12"}, {"2", "服务质量", "齐备", "20", "12"}},
+				headers: []int{1},
+				expect:  false,
+			},
+			{
+				tag:     "plain_percentage_weight_non_score",
+				rows:    [][]string{{"序号", "指标", "说明", "权重", "完成率"}, {"1", "响应时效", "占比统计", "40%", "98%"}, {"2", "巡检覆盖", "占比统计", "60%", "100%"}},
+				headers: []int{1},
+				expect:  false,
+			},
+			{
+				tag:     "headerless_plain_data_table",
+				rows:    [][]string{{"1", "主机巡检", "正常", "10", "8"}, {"2", "网络巡检", "正常", "12", "12"}},
+				headers: []int{},
+				expect:  false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.tag, func(t *testing.T) {
+				file := M{"id": "qa-" + tc.tag, "parse_version_id": "pv-" + tc.tag, "name": "合成.docx"}
+				set := evidenceSet{files: []M{file}}
+				for ri, cols := range tc.rows {
+					set.passages = append(set.passages, makeRow(file, "tbl-"+tc.tag, ri+1, cols))
+				}
+				tab := nativeTables(set)[0]
+				rep := M{}
+				m, err := tab.mapping(M{"kind": "ledger", "headers": tc.headers, "other_numeric_columns": tab.numberColumns(), "reason": "合成记录核验"})
+				if err == nil {
+					err = tab.applyMapping(rep, m)
+				}
+				if tc.expect {
+					_, code, _ := validationDetail(err)
+					if code != "table_score_header_conflict" {
+						t.Fatalf("%s: expected table_score_header_conflict, got code=%q err=%v state=%s", tc.tag, code, err, str(rep, "state"))
+					}
+				} else if err != nil || str(rep, "state") != "complete" {
+					t.Fatalf("%s: non-score control falsely blocked: err=%v state=%s", tc.tag, err, str(rep, "state"))
+				}
+			})
+		}
+	})
 }

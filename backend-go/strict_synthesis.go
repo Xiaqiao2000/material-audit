@@ -24,13 +24,20 @@ func strictSynthesisCitations(reply M, input M) error {
 		return errors.New("综合判断缺少有效引文")
 	}
 	seen := map[int]bool{}
+	var outOfRange []int
+	var duplicates []int
 	performance := has([]string{"pass", "fail"}, str(reply, "verdict"))
 	sectioned := num(input, "synthesis_protocol", 0) == 3 && input["section_findings"] != nil
 	actual := false
 	for _, ref := range refs {
 		i := num(ref, "index", 0)
-		if i < 1 || i > len(evidence) || seen[i] {
-			return errors.New("综合判断引文编号越界或重复")
+		if i < 1 || i > len(evidence) {
+			outOfRange = append(outOfRange, i)
+			continue
+		}
+		if seen[i] {
+			duplicates = append(duplicates, i)
+			continue
 		}
 		seen[i] = true
 		row := evidence[i-1]
@@ -41,6 +48,10 @@ func strictSynthesisCitations(reply M, input M) error {
 		} else if !flag(row, "contract") {
 			actual = true
 		}
+	}
+	if len(outOfRange) > 0 || len(duplicates) > 0 {
+		return fmt.Errorf("综合判断引文编号越界或重复：本次 evidence.index 合法范围为 1..%d（请勿误用 unit/file/行号）；越界编号=%s，重复编号=%s",
+			len(evidence), formatIntSample(outOfRange, 12), formatIntSample(duplicates, 12))
 	}
 	if !actual && flag(input, "require_delivery_citation") {
 		return errors.New("有相关交付组，须至少引用其中一处交付原文，无关组和合同不能替代")

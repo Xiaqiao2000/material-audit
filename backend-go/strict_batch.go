@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -423,6 +424,32 @@ func (s *Server) strictAttempt(ctx context.Context, owner string, model M, promp
 		out.problem = fmt.Sprintf("第 %d 批补核原文和规则超过上下文容量，未截断原文", num(w.input, "batch", 0))
 		return out
 	}
+	if err != nil && depth > 0 && compact != nil && opts.retries == 0 && fits &&
+		len(pending) > 0 && isRepairableGroupGap(err) &&
+		(len(out.accepted) > 0 || compactHasPartialProgress(compact, pending)) &&
+		ctx.Err() == nil && !auditModelStopped(ctx) && (activeJob == nil || activeJob()) {
+		// Bounded 1-pass only_groups repair after a timeout/length split:
+		// validateResponse already checkpointed accepted points, kept verified
+		// groups in compact.parts, and narrowed messages[1] via prepare() to
+		// only the missing groups of unresolved points. Never retries HTTP/timeout
+		// errors and never loops.
+		_, _, repairMsg := validationDetail(err)
+		if repairMsg == "" {
+			repairMsg = "缺少证据组回执，未回的组不能视为无关"
+		}
+		repairMsgs := withReviewHint(messages, "上次校验未通过："+repairMsg+"。只核对本次列出的内容，按本次批次号、编号和原文返回，禁止重复已完成项。")
+		repairOpts := opts
+		repairOpts.retries = 0
+		repairOpts.splitOnLength = false
+		repairOpts.splitSlowBody = nil
+		repairOpts.canSplitLength = nil
+		repairOpts.resubmission = true
+		_, err = s.requestChat(stage, owner, model, repairMsgs, repairOpts)
+		if !fits {
+			out.problem = fmt.Sprintf("第 %d 批补核原文和规则超过上下文容量，未截断原文", num(w.input, "batch", 0))
+			return out
+		}
+	}
 	if limit, ok := err.(outputLimitError); ok && opts.splitOnLength && limit.retriesLeft > 0 && len(pending) == 1 {
 		// Row validation already narrowed a multi-point request. Keep that
 		// smaller window and consume only the remaining single-point budget.
@@ -439,4 +466,32 @@ func (s *Server) strictAttempt(ctx context.Context, owner string, model M, promp
 		}
 	}
 	return out
+}
+
+func isRepairableGroupGap(err error) bool {
+	var issue validationIssue
+	if !errors.As(err, &issue) || issue.reason != "validation_failed" {
+		return false
+	}
+	switch issue.code {
+	case "checks_group_missing", "checks_group_class", "checks_group_type",
+		"checks_group_empty", "group_source_range", "checks_group_reason",
+		"checks_group_fields", "checks_group_duplicate", "checks_group_invalid":
+		return true
+	}
+	return false
+}
+
+func compactHasPartialProgress(compact *compactRequest, pending map[string]bool) bool {
+	if compact == nil {
+		return false
+	}
+	for pid := range pending {
+		for _, part := range compact.parts[pid] {
+			if part.mark != 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
