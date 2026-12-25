@@ -20,6 +20,10 @@ const selected = computed(() => templates.value.find((t) => t.id === options.val
 const stale = computed(() => templates.value.length && options.value.extraction_prompt &&
   (!selected.value || selected.value.revision !== options.value.extraction_prompt.revision))
 
+function defaultTemplate(available: ContractPromptTemplate[]) {
+  return available.find((t) => t.default) ?? available[0]
+}
+
 function chooseTemplate(id: string) {
   const template = templates.value.find((item) => item.id === id)
   if (template) options.value.extraction_prompt = {
@@ -56,7 +60,8 @@ async function refreshTemplates() {
       chooseTemplate('custom')
       ElMessage.warning('原模板已删除，请重新选择模板或填写本次提示词')
     } else {
-      chooseTemplate(selected.value?.id ?? items[0].id)
+      const targetId = selected.value?.id ?? defaultTemplate(items)?.id
+      if (targetId) chooseTemplate(targetId)
       ElMessage.success('已载入最新模板')
     }
   } catch (e) {
@@ -68,7 +73,8 @@ async function refreshTemplates() {
 watch(
   [templates, () => options.value.extraction_prompt],
   ([available, choice]) => {
-    if (!choice && available.length) chooseTemplate(available[0].id)
+    const fallback = defaultTemplate(available)
+    if (!choice && fallback) chooseTemplate(fallback.id)
   },
 )
 const parents = computed(() =>
@@ -163,10 +169,16 @@ onMounted(async () => {
     <div class="template-row">
       <el-select :model-value="selected?.id" filterable :disabled="refreshing"
         placeholder="选择提取模板" @change="switchTemplate">
-        <el-option v-for="t in templates" :key="t.id" :value="t.id" :label="t.name" />
+        <el-option v-for="t in templates" :key="t.id" :value="t.id" :label="t.name">
+          <div class="template-option">
+            <span class="template-option-name">{{ t.name }}</span>
+            <span v-if="t.default" class="template-badge">默认</span>
+          </div>
+        </el-option>
       </el-select>
       <el-button :loading="refreshing" :disabled="!templates.length" @click="refreshTemplates">刷新模板</el-button>
     </div>
+    <span class="prompt-hint">默认采用精简履约验收（保留人数/岗位/每班人数配置及适用条件，通用保密/管理/付款等参考条款将默认折叠免逐条）。</span>
     <span v-if="stale" class="stale">原模板已变更，请刷新模板或重新选择。</span>
   </el-form-item>
   <el-form-item v-if="options.extraction_prompt" label="本次提示词" required>
@@ -179,6 +191,19 @@ onMounted(async () => {
 <style scoped>
 .template-row { width: 100%; display: flex; align-items: center; gap: 8px; }
 .template-row .el-select { flex: 1; min-width: 0; }
-.prompt-hint, .stale { margin-top: 5px; font-size: 12px; line-height: 1.5; color: var(--text-muted); }
+.template-option { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.template-option-name { overflow: hidden; text-overflow: ellipsis; }
+.template-badge {
+  flex: none;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--brand-primary-border);
+  background: var(--brand-primary-soft);
+  color: var(--brand-primary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+}
+.prompt-hint, .stale { display: block; width: 100%; margin-top: 5px; font-size: 12px; line-height: 1.5; color: var(--text-muted); }
 .stale { color: var(--status-missing); }
 </style>

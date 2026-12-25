@@ -98,7 +98,8 @@ class ContractRules(unittest.TestCase):
         model = call("POST","/models",member,{"base_url":os.environ["AUDIT_TEST_GATEWAY"],"model_id":"contract-fixture"})["id"]
         options = dict(project_id=project_id,model_id=model,version_ids=[])
         templates = call("GET", "/contract-rule-templates", member)["items"]
-        self.assertEqual(templates[0]["id"], "general")
+        self.assertEqual(templates[0]["id"], "delivery")
+        self.assertTrue(templates[0].get("default"))
         maintenance = next(t for t in templates if t["id"] == "maintenance")
         custom_text = "只核对巡检报告。\n签收另查。  "
         options["extraction_prompt"] = {"template_id": maintenance["id"], "content": custom_text}

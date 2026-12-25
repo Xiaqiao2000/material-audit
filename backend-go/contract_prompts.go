@@ -25,8 +25,8 @@ var legacyContractSystemPrompt string
 
 func contractPromptTemplates() []M {
 	return []M{
+		{"id": "delivery", "name": "精简履约验收（送签前）", "content": strings.TrimSpace(deliveryContractConstraints), "default": true},
 		{"id": "general", "name": "通用交付验收", "content": strings.TrimSpace(generalContractConstraints)},
-		{"id": "delivery", "name": "精简履约验收（送签前）", "content": strings.TrimSpace(deliveryContractConstraints)},
 		{"id": "maintenance", "name": "软件维保送签前初审", "content": strings.TrimSpace(maintenanceContractConstraints)},
 		{"id": "custom", "name": "自定义", "content": ""},
 	}

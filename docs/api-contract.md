@@ -126,7 +126,9 @@ GET/POST /tags，PUT/DELETE /tags/:id。{id,name,keywords:string[],description,s
 
 ### 合同生成与确认
 
-`POST /contract-rules` 和上传表单的 `contract_rule_options` 均接受 `extraction_prompt: {template_id, revision?, content?}`。缺省使用当前工作区通用交付验收正文。选模板不传正文时读取已保存版本，传入正文仅影响本次生成。`custom` 必须传正文。前端提交当前版本，过期返回 409，生成窗口可「刷新模板」。旧调用仍可省略版本。精简履约验收（`delivery`）的内置正文按适用性、可取证性及同一场景归并筛选，区分定期必交和按事件触发的义务，不指定条数。
+`POST /contract-rules` 和上传表单的 `contract_rule_options` 均接受 `extraction_prompt: {template_id, revision?, content?}`。缺省使用当前工作区默认模板（`delivery`「精简履约验收（送签前）」，模板列表项带可选 `default: true`）。选模板不传正文时读取已保存版本，传入正文仅影响本次生成。`custom` 必须传正文。前端提交当前版本，过期返回 409，生成窗口可「刷新模板」。旧调用仍可省略版本。精简履约验收（`delivery`）内置正文按验收决定分为 `mandatory`（本期必审）、`conditional`（条件触发）、`review_needed`（待确认）、`reference`（仅供参考）四档，保留明确人员数量/岗位/驻场/每班人数及上下限（支持中文数字），不将人员纪律/简历/资质泛化为独立必审，普通保密/知识产权/付款/管理/后续签章等参考条款默认折叠免逐条确认（可恢复，未恢复默认忽略不入审）。
+
+合同规则行支持向后兼容可选字段：`review_tier`、`tier_reason`、`verification_issues`、`verification_codes`、`citations`（跨组同义务合并保留的多处原文定位）、`merged_count`。后端逐行校验引文支撑（防凭空添加数字/交付物/签字盖章及按需变固定），未通过项置 `verified=false` 且禁止自动或手工采纳入审；跨组/正文附件同一义务在对象、频率（如每季/每季度）、触发条件、数值、冲突状态与规则归属一致时合并并保留全部引文与已有规则关联，同段同引文不同标准绝不吞并。确认接口中未传决定的 `reference` 折叠项安全默认记为 `ignore`，活跃非参考项仍须逐项明确决定。
 
 服务端以正文、两个换行符、只读的 `protocol` 拼接完整系统提示词，不采用客户端自填的协议或系统提示词。证据、逐字引文与输出要求固定。提交上传或生成时冻结模板标识、名称、正文、完整提示词。模板后续修改、恢复或删除均不改变在途任务、历史草稿和证据。未保存快照的历史任务仍使用旧版固定提示词。
 

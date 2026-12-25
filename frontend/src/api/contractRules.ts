@@ -9,6 +9,7 @@ export interface ContractPromptTemplate {
   content: string
   builtin: boolean
   modified: boolean
+  default?: boolean
   revision: string
 }
 export interface ContractPromptLibrary {
@@ -40,6 +41,20 @@ export const relationLabels: Record<Relation, string> = {
   new: '合同新增',
   conflict: '条款冲突',
 }
+export type ReviewTier = 'mandatory' | 'conditional' | 'review_needed' | 'reference'
+export const reviewTierLabels: Record<ReviewTier, string> = {
+  mandatory: '本期必审',
+  conditional: '条件触发',
+  review_needed: '待确认',
+  reference: '仅供参考',
+}
+export interface ContractCitation {
+  locator_label: string
+  parse_source: string
+  quote: string
+  display_filename?: string
+  context?: string
+}
 export interface Decision {
   action: '' | 'accept' | 'edit' | 'ignore'
   standard: string
@@ -65,7 +80,13 @@ export interface ContractRow {
   verified: boolean
   target_id?: string
   context?: string
-  citation?: { locator_label: string; parse_source: string; quote: string }
+  citation?: ContractCitation
+  citations?: ContractCitation[]
+  merged_count?: number
+  review_tier?: ReviewTier
+  tier_reason?: string
+  verification_issues?: string[]
+  verification_codes?: string[]
   decision?: Decision
 }
 export interface DraftSummary {

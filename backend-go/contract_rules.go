@@ -283,25 +283,59 @@ func contractRows(raw string, group []passage, base []M) ([]M, error) {
 		rel := str(item, "relation")
 		row := pick(item, "title", "standard", "quote", "difference", "relation")
 		valid := has([]string{"covered", "partial", "new", "conflict"}, rel) && str(row, "standard") != "" && str(row, "title") != ""
+		var codes, issues []string
+		if !valid {
+			codes = append(codes, "invalid_fields")
+			issues = append(issues, "条款缺少有效标题、标准或分类")
+		}
+		quoteLocated := false
 		if seg >= 1 && seg <= len(group) {
 			ref, ok := citation(group[seg-1], str(item, "quote"))
 			if ok && selectionQuote(group[seg-1].text, str(item, "quote")) {
 				row["citation"] = ref
 				row["context"] = group[seg-1].text
+				quoteLocated = true
 			} else {
 				valid = false
+				codes = append(codes, "quote_not_found")
+				issues = append(issues, "引文未能在对应原段逐字定位")
 			}
 		} else {
 			valid = false
+			codes = append(codes, "segment_out_of_range")
+			issues = append(issues, "引文段落编号超出本组范围")
 		}
 		if tgt > 0 && tgt <= len(base) {
 			row["target_id"] = base[tgt-1]["id"]
 		}
 		if (rel == "new" && tgt != 0) || (rel != "new" && (tgt < 1 || tgt > len(base))) {
 			valid = false
+			codes = append(codes, "invalid_target")
+			issues = append(issues, "分类与关联的已有规则编号不匹配")
+		}
+		// Backend citation-support guard: block fabricated numbers, deliverables,
+		// signature/stamp requirements, and on-demand-to-fixed distortions.
+		if quoteLocated && str(row, "standard") != "" {
+			supCodes, supIssues := verifyContractRowSupport(str(row, "standard"), str(item, "quote"))
+			if len(supCodes) > 0 {
+				valid = false
+				codes = append(codes, supCodes...)
+				issues = append(issues, supIssues...)
+			}
 		}
 		row["verified"] = valid
-		row["id"] = digest([]byte(pack([]any{row["citation"], row["title"], row["target_id"], row["quote"]})))[:24]
+		if len(codes) > 0 {
+			row["verification_codes"] = codes
+			row["verification_issues"] = issues
+		}
+		tier, tierReason := classifyContractRowTier(row, str(item, "review_tier"))
+		row["review_tier"] = tier
+		if tierReason != "" {
+			row["tier_reason"] = tierReason
+		}
+		// Include standard and relation in row ID so distinct standards extracted
+		// from the same quote/title/target are never silently swallowed.
+		row["id"] = digest([]byte(pack([]any{row["citation"], row["title"], row["target_id"], row["quote"], strings.TrimSpace(str(row, "standard")), rel})))[:24]
 		rows = append(rows, row)
 	}
 	return rows, nil
@@ -401,9 +435,12 @@ func (s *Server) extractContractRules(ctx context.Context, op Operation) error {
 				rows = append(rows, r)
 				seen[id] = true
 			}
-			if flag(r, "verified") {
-				matched[str(r, "target_id")] = true
-			}
+		}
+	}
+	rows = mergeExtractedContractRows(rows)
+	for _, r := range rows {
+		if flag(r, "verified") {
+			matched[str(r, "target_id")] = true
 		}
 	}
 	unmatched := []string{}
@@ -601,11 +638,26 @@ func (s *Server) confirmContractRules(c *gin.Context) {
 		rows := maps(b["rows"])
 		decisions := maps(m["decisions"])
 		chosen := byID(decisions)
-		if len(decisions) != len(rows) || len(chosen) != len(rows) {
-			invalid("每个条款都需要一个明确决定")
+		if len(chosen) != len(decisions) {
+			invalid("每个条款只能提交一个明确决定")
+		}
+		rowByID := byID(rows)
+		for id := range chosen {
+			if rowByID[id] == nil {
+				invalid("包含不属于当前草稿的条款决定")
+			}
 		}
 		for _, r := range rows {
 			dec := chosen[str(r, "id")]
+			if dec == nil {
+				// Folded reference-only rows may be omitted and safely default to ignore
+				// (never auto-accepted into audit). Active rows strictly require a decision.
+				if str(r, "review_tier") == reviewTierReference {
+					r["decision"] = M{"action": "ignore"}
+					continue
+				}
+				invalid("每个条款都需要一个明确决定")
+			}
 			action := str(dec, "action")
 			if !has([]string{"accept", "edit", "ignore"}, action) {
 				invalid("请逐项采纳、修改或忽略")
@@ -717,7 +769,7 @@ func manualContractRow(file M, segments []M, base map[string]M, item M) M {
 		if match != nil || strings.Count(body, quote) > 1 {
 			invalid("补录引文有多个位置，请填写准确位置或延长引文")
 		}
-		match = M{"id": digest([]byte(pack([]any{ref, title, target})))[:24], "title": title, "standard": standard, "quote": quote, "citation": ref, "context": body, "relation": relation, "target_id": target, "verified": true, "difference": "经理按合同原文补录", "manual": true, "decision": M{"action": "accept"}}
+		match = M{"id": digest([]byte(pack([]any{ref, title, target, standard})))[:24], "title": title, "standard": standard, "quote": quote, "citation": ref, "context": body, "relation": relation, "target_id": target, "verified": true, "review_tier": reviewTierMandatory, "difference": "经理按合同原文补录", "manual": true, "decision": M{"action": "accept"}}
 	}
 	if match == nil {
 		invalid("补录原文未能在合同快照逐字定位，请核对引文与位置")
@@ -769,8 +821,18 @@ func mergeDecisions(points []M, b M) []M {
 			index[id] = p
 			points = append(points, p)
 		}
-		ref := object(row["citation"])
-		p["contract_basis"] = strings.TrimSpace(str(p, "contract_basis") + "\n" + str(ref, "display_filename") + " " + str(ref, "locator_label") + "：" + str(ref, "quote"))
+		cites := rowCitations(row)
+		if len(cites) == 0 {
+			if ref := object(row["citation"]); ref != nil {
+				cites = []M{ref}
+			}
+		}
+		for _, ref := range cites {
+			basisLine := strings.TrimSpace(str(ref, "display_filename") + " " + str(ref, "locator_label") + "：" + str(ref, "quote"))
+			if basisLine != "" && !strings.Contains(str(p, "contract_basis"), basisLine) {
+				p["contract_basis"] = strings.TrimSpace(str(p, "contract_basis") + "\n" + basisLine)
+			}
+		}
 		p["requires_contract_basis"] = true
 		p["basis_scope"] = "project_contract"
 		if target != "" && relation == "conflict" {
@@ -783,7 +845,11 @@ func mergeDecisions(points []M, b M) []M {
 		if note := str(dec, "note"); note != "" {
 			p["evidence_guidance"] = str(p, "evidence_guidance") + "\n经理确认的适用口径：" + note
 		}
-		p["contract_rule_refs"] = append(maps(p["contract_rule_refs"]), M{"draft_id": b["id"], "row_id": row["id"], "citation": ref, "decision": dec})
+		for _, ref := range cites {
+			auditRef := merge(M{}, ref)
+			delete(auditRef, "context")
+			p["contract_rule_refs"] = append(maps(p["contract_rule_refs"]), M{"draft_id": b["id"], "row_id": row["id"], "citation": auditRef, "decision": dec})
+		}
 	}
 	return points
 }

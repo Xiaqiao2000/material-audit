@@ -49,6 +49,7 @@ const materialId = ref(''),
 const promptOptions = ref<InstanceType<typeof ContractRuleOptions>>()
 const options = ref<ContractOptions>({ project_id: '', model_id: '', version_ids: [] })
 const decisions = ref<Record<string, Decision>>({}),
+  restoredReferenceIds = ref<Set<string>>(new Set()),
   warningsReviewed = ref(false)
 const status: Record<string, string> = {
   queued: '等待生成',
@@ -59,7 +60,30 @@ const status: Record<string, string> = {
   failed: '生成失败',
   interrupted: '已中断',
 }
-const decided = computed(() => Object.values(decisions.value).filter((d) => d.action).length)
+const activeRows = computed(() =>
+  (detail.value?.rows ?? []).filter(
+    (r) =>
+      r.review_tier !== 'reference' ||
+      restoredReferenceIds.value.has(r.id) ||
+      decisions.value[r.id]?.action === 'accept' ||
+      decisions.value[r.id]?.action === 'edit',
+  ),
+)
+const foldedReferenceRows = computed(() => {
+  const activeIdSet = new Set(activeRows.value.map((r) => r.id))
+  return (detail.value?.rows ?? []).filter((r) => !activeIdSet.has(r.id))
+})
+const activeDecided = computed(
+  () => activeRows.value.filter((r) => !!decisions.value[r.id]?.action).length,
+)
+const confirmButtonLabel = computed(() => {
+  const x = activeDecided.value
+  const m = activeRows.value.length
+  const k = foldedReferenceRows.value.length
+  return k > 0
+    ? `确认项目规则（已处理 ${x} / ${m}，另 ${k} 条参考默认跳过）`
+    : `确认项目规则（${x} / ${m}）`
+})
 function failure(e: unknown) {
   return getErrorMessage(e, '请求失败，请重试')
 }
@@ -90,6 +114,7 @@ async function select(id: string) {
   detail.value = undefined
   error.value = ''
   decisions.value = {}
+  restoredReferenceIds.value = new Set()
   warningsReviewed.value = false
   await new Promise<void>((resolve) => {
     let settled = false
@@ -237,9 +262,23 @@ async function confirm() {
   const version = generation
   busy.value = true
   try {
+    const foldedIdSet = new Set(foldedReferenceRows.value.map((r) => r.id))
+    const payload = (d.rows ?? []).map((r) => {
+      const existing = decisions.value[r.id] ?? {
+        action: '',
+        standard: r.standard,
+        note: '',
+        relation: r.relation,
+        target_id: r.target_id ?? '',
+      }
+      if (foldedIdSet.has(r.id)) {
+        return { id: r.id, ...existing, action: 'ignore' as const }
+      }
+      return { id: r.id, ...existing }
+    })
     await confirmContractDraft(
       d.id,
-      Object.entries(decisions.value).map(([id, v]) => ({ id, ...v })),
+      payload,
       warningsReviewed.value,
       manual.value,
     )
@@ -252,10 +291,19 @@ async function confirm() {
     busy.value = false
   }
 }
-function acceptCovered() {
-  for (const r of detail.value?.rows ?? [])
-    if (r.verified && r.relation === 'covered' && !decisions.value[r.id]?.action)
+function acceptFilteredCovered(ids: string[]) {
+  const idSet = new Set(ids)
+  for (const r of activeRows.value) {
+    if (
+      idSet.has(r.id) &&
+      r.verified &&
+      r.relation === 'covered' &&
+      decisions.value[r.id] &&
+      !decisions.value[r.id].action
+    ) {
       decisions.value[r.id].action = 'accept'
+    }
+  }
 }
 watch(() => route.query.id, (id) => {
   if (typeof id === 'string') void select(id)
@@ -358,7 +406,8 @@ onMounted(() => refresh())
             :key="detail.id"
             :draft="detail"
             v-model:decisions="decisions"
-            @accept-covered="acceptCovered"
+            v-model:restored-ids="restoredReferenceIds"
+            @accept-filtered-covered="acceptFilteredCovered"
           />
           <section v-if="detail.can_confirm" class="manual">
             <el-button @click="addManual">补录遗漏条款</el-button>
@@ -395,11 +444,11 @@ onMounted(() => refresh())
               type="primary"
               :loading="busy"
               :disabled="
-                decided !== (detail.rows?.length || 0) ||
+                activeDecided !== activeRows.length ||
                 (!!detail.contract.warnings?.length && !warningsReviewed)
               "
               @click="confirm"
-              >确认项目规则（{{ decided }} / {{ detail.rows?.length || 0 }}）</el-button
+              >{{ confirmButtonLabel }}</el-button
             >
           </footer>
           <p v-if="detail.confirmed_by">

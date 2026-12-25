@@ -3,8 +3,9 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Search } from '@element-plus/icons-vue'
 import {
-  commitContractTransfer, previewContractTransfer, relationLabels,
-  type ContractDraft, type ContractTransferInput, type ContractTransferPreview, type ContractTransferReceipt,
+  commitContractTransfer, previewContractTransfer, relationLabels, reviewTierLabels,
+  type ContractCitation, type ContractDraft, type ContractTransferInput,
+  type ContractTransferPreview, type ContractTransferReceipt, type ReviewTier,
 } from '@/api/contractRules'
 import { listRuleVersions, listTags, listVersionPoints } from '@/api/rules'
 import type { RulePointItem, RuleVersionItem, TagItem } from '@/api/types'
@@ -42,10 +43,27 @@ function mergePoint(id: string) {
 }
 const accepted = computed(() => (props.draft.rows ?? []).flatMap((r, i) => {
   const d = r.decision
-  if (!r.verified || !r.quote || r.citation?.quote !== r.quote ||
+  const citations: ContractCitation[] = r.citations?.length
+    ? r.citations
+    : r.citation
+      ? [r.citation]
+      : []
+  const hasMatchingCitation =
+    !!r.quote && (r.citation?.quote === r.quote || citations.some(c => c.quote === r.quote))
+  if (!r.verified || !hasMatchingCitation ||
     !d || (d.action !== 'accept' && d.action !== 'edit')) return []
+  const citationCount = Math.max(citations.length, r.merged_count ?? 0)
+  const tier: ReviewTier | undefined = r.review_tier
   return [{
-    id: r.id, row: i + 1, title: r.title, quote: r.quote, locator: r.citation?.locator_label,
+    id: r.id,
+    row: i + 1,
+    title: r.title,
+    quote: r.quote,
+    locator: r.citation?.locator_label || citations[0]?.locator_label,
+    citations,
+    citationCount,
+    tier,
+    tierLabel: tier ? reviewTierLabels[tier] : '',
     decision: r.manual ? '人工补录' : d.action === 'edit' ? '修改后采纳' : '采纳',
     standard: d.action === 'edit' ? d.standard : r.standard,
     relation: relationLabels[d.action === 'edit' && d.relation ? d.relation : r.relation],
@@ -56,8 +74,16 @@ const filtered = computed(() => {
   const term = query.value.trim().toLowerCase()
   if (!term) return accepted.value
   if (/^#\d+$/.test(term)) return accepted.value.filter(r => r.row === Number(term.slice(1)))
-  return accepted.value.filter(r => [r.title, r.quote, r.standard, r.decision, r.relation]
-    .some(value => value.toLowerCase().includes(term)))
+  return accepted.value.filter(r => [
+    r.title,
+    r.quote,
+    r.locator,
+    r.standard,
+    r.decision,
+    r.relation,
+    r.tierLabel,
+    ...r.citations.flatMap(c => [c.locator_label, c.quote, c.display_filename, c.context]),
+  ].some(value => value?.toLowerCase().includes(term)))
 })
 const page = useListPage(() => filtered.value, [query])
 const previewPage = useListPage(() => preview.value?.rows ?? [], [preview])
@@ -247,7 +273,7 @@ async function commit() {
             :indeterminate="selectedCount > 0 && selectedCount < filtered.length" :disabled="reading || !filtered.length"
             @change="toggleAll(!!$event)">{{ query.trim() ? '全选筛选结果' : '全选' }}（{{ filtered.length }}）</el-checkbox>
           <strong>已选 {{ selected.size }} / {{ accepted.length }}</strong>
-          <el-input v-model="query" :prefix-icon="Search" clearable aria-label="搜索已采纳条款" placeholder="搜索条款、原文或 #序号" />
+          <el-input v-model="query" :prefix-icon="Search" clearable aria-label="搜索已采纳条款" placeholder="搜索条款、层级、原文或 #序号" />
         </div>
         <div class="scroll" :key="[page.page, page.size, query].join('-')">
           <table aria-label="可转入的合同规则">
@@ -256,11 +282,25 @@ async function commit() {
               <tr v-for="r in page.rows" :key="r.id" :class="{ selected: selected.has(r.id) }">
                 <td><el-checkbox :model-value="selected.has(r.id)" :disabled="reading"
                   @change="toggle(r.id, !!$event)">#{{ r.row }}</el-checkbox></td>
-                <td><strong>{{ r.title }}</strong><small>{{ r.decision }} · {{ r.relation }}</small></td>
+                <td>
+                  <strong>{{ r.title }}</strong>
+                  <div v-if="r.tier || r.citationCount > 1" class="row-tags">
+                    <span v-if="r.tier" class="tier-badge" :class="r.tier">{{ r.tierLabel }}</span>
+                    <span v-if="r.citationCount > 1" class="citation-count">含 {{ r.citationCount }} 处引文</span>
+                  </div>
+                  <small>{{ r.decision }} · {{ r.relation }}</small>
+                </td>
                 <td>{{ r.standard }}
                   <details>
-                    <summary>合同引文 · {{ r.locator || '查看原文' }}</summary>
-                    <p>{{ r.quote }}</p>
+                    <summary>合同引文 · {{ r.locator || '查看原文' }}<template v-if="r.citationCount > 1">（含 {{ r.citationCount }} 处引文）</template></summary>
+                    <template v-if="r.citations.length > 1">
+                      <div v-for="(c, idx) in r.citations" :key="idx" class="citation-item">
+                        <small class="citation-locator">引文 {{ idx + 1 }} · {{ c.locator_label || '原文未定位' }}<template v-if="c.display_filename">（{{ c.display_filename }}）</template></small>
+                        <p>{{ c.quote }}</p>
+                        <p v-if="c.context" class="citation-context">{{ c.context }}</p>
+                      </div>
+                    </template>
+                    <p v-else>{{ r.quote }}</p>
                     <p v-if="r.note">处理依据　{{ r.note }}</p>
                   </details>
                 </td>
@@ -342,4 +382,14 @@ summary { cursor: pointer; color: var(--brand-primary); margin: 3px 0; }
 .actions .el-button { margin: 0; }
 td :deep(.el-checkbox) { height: auto; }
 td .el-button { margin-left: 8px; font-size: 13px; }
+.row-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.tier-badge, .citation-count { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 3px; font-size: 11px; font-weight: 550; line-height: 1.45; }
+.tier-badge.mandatory { background: var(--status-mandatory-bg); color: var(--status-mandatory); border: 1px solid var(--status-mandatory-bd); }
+.tier-badge.conditional { background: var(--brand-primary-soft); color: var(--brand-primary); border: 1px solid var(--brand-primary-border); }
+.tier-badge.review_needed { background: var(--status-missing-bg); color: var(--status-missing); border: 1px solid var(--status-missing-bd); }
+.tier-badge.reference { background: var(--status-incomplete-bg); color: var(--status-incomplete); border: 1px solid var(--status-incomplete-bd); }
+.citation-count { background: var(--bg-subtle); color: var(--text-secondary); border: 1px solid var(--border-light); font-variant-numeric: tabular-nums; }
+.citation-item { padding: 6px 8px; margin: 4px 0; border-left: 2px solid var(--brand-primary-border); background: var(--bg-subtle); border-radius: 0 3px 3px 0; }
+.citation-locator { margin-top: 0; color: var(--brand-primary); font-weight: 550; }
+.citation-context { margin-top: 3px; font-size: 12px; color: var(--text-muted); }
 </style>

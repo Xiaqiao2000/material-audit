@@ -38,11 +38,14 @@ func TestTeamContractTemplatesAndQueuedSnapshot(t *testing.T) {
 	if str(before, "scope") != "shared" {
 		t.Fatal("shared scope missing")
 	}
-	general := byID(maps(before["items"]))["general"]
+	delivery := byID(maps(before["items"]))["delivery"]
+	if !flag(delivery, "default") {
+		t.Fatal("delivery template must be marked default")
+	}
 	const content = "合成测试：仅核验例行检查清单。"
-	request(alice, "PUT", "/general", M{"scope": "shared", "revision": general["revision"], "name": general["name"], "content": content, "protocol": "非法覆盖"})
+	request(alice, "PUT", "/delivery", M{"scope": "shared", "revision": delivery["revision"], "name": delivery["name"], "content": content, "protocol": "非法覆盖"})
 	readBack := request(bob, "GET", "", nil)
-	modified := byID(maps(readBack["items"]))["general"]
+	modified := byID(maps(readBack["items"]))["delivery"]
 	if str(modified, "content") != content || !flag(modified, "modified") || str(readBack, "protocol") != strings.TrimSpace(contractOutputProtocol) {
 		t.Fatal("team override or fixed protocol incorrect")
 	}
@@ -55,9 +58,9 @@ func TestTeamContractTemplatesAndQueuedSnapshot(t *testing.T) {
 	model := createEntity(d, sharedWorkspaceID, "model", "", "测试模型", merge(baseModel(), M{"base_url": "https://gateway.invalid"}))
 	project := createEntity(d, sharedWorkspaceID, "dc_project", "", "合成项目", M{"formal": true})
 	options := s.contractOptions(d, sharedWorkspaceID, M{"project_id": project.ID, "model_id": model.ID}, "contract")
-	restored := request(bob, "POST", "/general/restore", M{"scope": "shared", "revision": modified["revision"]})
-	fresh := byID(maps(restored["items"]))["general"]
-	if fresh["content"] != general["content"] || fresh["revision"] == general["revision"] || flag(fresh, "modified") {
+	restored := request(bob, "POST", "/delivery/restore", M{"scope": "shared", "revision": modified["revision"]})
+	fresh := byID(maps(restored["items"]))["delivery"]
+	if fresh["content"] != delivery["content"] || fresh["revision"] == delivery["revision"] || flag(fresh, "modified") {
 		t.Fatal("restore must return to the shipped defaults with a fresh revision")
 	}
 	job := s.enqueueContract(d, sharedWorkspaceID, actorSnapshot(alice), M{"id": uid(), "name": "合成.txt", "purpose": "contract"}, options)

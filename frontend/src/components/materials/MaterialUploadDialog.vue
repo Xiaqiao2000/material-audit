@@ -305,9 +305,18 @@ const emit = defineEmits<{
   'closed-while-running': []
 }>()
 
+function createEmptyContractOptions(): ContractOptions {
+  return { project_id: '', model_id: '', version_ids: [] }
+}
+
 const promptOptions = ref<InstanceType<typeof ContractRuleOptions>>()
-const contractOptions = ref<ContractOptions>({ project_id: '', model_id: '', version_ids: [] })
+const contractOptions = ref<ContractOptions>(createEmptyContractOptions())
 const generateContractRules = ref(true)
+
+function resetContractRuleState(): void {
+  contractOptions.value = createEmptyContractOptions()
+  generateContractRules.value = true
+}
 const form = reactive({ folder_id: '', purpose: '' })
 const uploadRef = ref<UploadInstance>()
 const folderInputRef = ref<HTMLInputElement | null>(null)
@@ -421,8 +430,7 @@ function stopUploadPolling(): void {
 }
 
 function resetUploadForm(): void {
-  contractOptions.value = { project_id: '', model_id: '', version_ids: [] }
-  generateContractRules.value = true
+  resetContractRuleState()
   form.purpose = ''
   stopUploadPolling()
   clearUploadQueue()
@@ -523,10 +531,23 @@ async function submitUpload(): Promise<void> {
 }
 
 watch(
+  () => form.purpose,
+  (purpose, prev) => {
+    const nextIsContract = isContractPurpose(purpose)
+    const prevIsContract = isContractPurpose(prev)
+    if (!nextIsContract || !prevIsContract) resetContractRuleState()
+  },
+)
+
+watch(generateContractRules, (enabled) => {
+  if (!enabled) contractOptions.value = createEmptyContractOptions()
+})
+
+watch(
   () => props.visible,
   (open) => {
     if (!open) return
-    if (uploadOperationId.value && isTerminalTaskStatus(uploadStatus.value)) resetUploadForm()
+    if (!uploadOperationId.value || isTerminalTaskStatus(uploadStatus.value)) resetUploadForm()
     if (!uploadOperationId.value) form.folder_id = props.defaultFolderId
   },
   { immediate: true },

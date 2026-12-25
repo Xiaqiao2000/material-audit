@@ -135,8 +135,12 @@ func TestRepeatedNewContractClauseKeepsBothCitations(t *testing.T) {
 
 func TestContractPromptFallbackAndSnapshot(t *testing.T) {
 	defaultPrompt := newContractPrompt(M{}, contractPromptTemplates())
-	if defaultPrompt["template_id"] != "general" || str(defaultPrompt, "content") == "" {
-		t.Fatal("requests without a template must get the default constraints")
+	if defaultPrompt["template_id"] != "delivery" || str(defaultPrompt, "content") == "" {
+		t.Fatal("requests without a template must default to compact delivery constraints")
+	}
+	generalPrompt := newContractPrompt(M{"extraction_prompt": M{"template_id": "general"}}, contractPromptTemplates())
+	if generalPrompt["template_id"] != "general" || str(generalPrompt, "content") == "" {
+		t.Fatal("general template must remain selectable")
 	}
 	compact := newContractPrompt(M{"extraction_prompt": M{"template_id": "delivery"}}, contractPromptTemplates())
 	if !strings.Contains(str(compact, "content"), "同一组证据") ||

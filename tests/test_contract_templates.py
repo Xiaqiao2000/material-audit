@@ -120,13 +120,13 @@ class ContractTemplates(unittest.TestCase):
         model = call("POST", "/models", self.member, dict(base_url=os.environ["AUDIT_TEST_GATEWAY"],
                                                           model_id="contract-fixture"))["id"]
         options = dict(project_id=project, model_id=model)
-        preset = self.original["general"]
-        path = TEMPLATES + "/general"
+        preset = self.original["delivery"]
+        path = TEMPLATES + "/delivery"
         edited = call("PUT", path, self.member, dict(version(preset), name=preset["name"], content="检查巡检频率。"))
-        general = indexed(edited)["general"]
+        default_tpl = indexed(edited)["delivery"]
         upload = upload_contract(self.member, options)
         # Restore as soon as the upload is accepted, before polling for parsing or extraction.
-        call("POST", path + "/restore", self.member, version(general))
+        call("POST", path + "/restore", self.member, version(default_tpl))
         file = wait(self.member, "/records/" + upload["operation_id"])["files"][0]
         options["material_id"] = file["material_id"]
 
@@ -141,7 +141,7 @@ class ContractTemplates(unittest.TestCase):
             self.assertEqual(draft["rows"][0]["difference"], hashlib.sha256(system.encode()).hexdigest())
             return snapshot
 
-        first = check_snapshot(file["contract_rule_id"], general, "检查巡检频率。")
+        first = check_snapshot(file["contract_rule_id"], default_tpl, "检查巡检频率。")
         created = call("POST", TEMPLATES, self.member, dict(scope="personal", name="报告交付", content="检查报告。"))
         key = created["id"]
         old = indexed(created)[key]

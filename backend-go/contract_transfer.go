@@ -215,9 +215,15 @@ func planContractTransfer(draft M, selected map[string]string, existing []Entity
 			item["code"], item["title"] = b["code"], b["title"]
 			merged++
 		}
-		source := M{"draft_id": draft["id"], "row_id": id, "row": i + 1, "contract_name": object(draft["contract"])["name"],
-			"locator_label": cite["locator_label"], "quote": cite["quote"], "standard": standard}
-		dst.body["contract_sources"] = append(maps(dst.body["contract_sources"]), source)
+		cites := rowCitations(r)
+		if len(cites) == 0 {
+			cites = []M{cite}
+		}
+		for _, rc := range cites {
+			source := M{"draft_id": draft["id"], "row_id": id, "row": i + 1, "contract_name": object(draft["contract"])["name"],
+				"locator_label": rc["locator_label"], "quote": rc["quote"], "standard": standard}
+			dst.body["contract_sources"] = append(maps(dst.body["contract_sources"]), source)
+		}
 		item["message"] = strings.Join(notes, "；")
 		titles[strings.TrimSpace(title)], pairs[pair] = true, true
 	}

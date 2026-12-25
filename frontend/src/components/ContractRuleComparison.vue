@@ -5,15 +5,20 @@ import { DEFAULT_LIST_PAGE_SIZE } from '@/utils/listPagination'
 import { ArrowDown, ArrowRight, Search } from '@element-plus/icons-vue'
 import {
   relationLabels,
+  reviewTierLabels,
+  type ContractCitation,
   type ContractDraft,
   type ContractRow,
   type Decision,
+  type ReviewTier,
 } from '@/api/contractRules'
 
 const props = defineProps<{ draft: ContractDraft }>()
 const decisions = defineModel<Record<string, Decision>>('decisions', { required: true })
-const emit = defineEmits<{ acceptCovered: [] }>()
+const restoredIds = defineModel<Set<string>>('restoredIds', { default: () => new Set<string>() })
+const emit = defineEmits<{ acceptFilteredCovered: [ids: string[]] }>()
 const tab = ref<'clauses' | 'unmatched'>('clauses')
+const tierFilter = ref<'all' | 'mandatory' | 'conditional' | 'review_needed'>('all')
 const category = ref('all')
 const query = ref('')
 const page = ref(1)
@@ -27,17 +32,50 @@ const actionButtons = [
   { key: 'edit', label: '修改' },
   { key: 'ignore', label: '忽略' },
 ] as const
+const activeTierOrder: ('mandatory' | 'conditional' | 'review_needed')[] = [
+  'mandatory',
+  'conditional',
+  'review_needed',
+]
 const sourceRows = computed(() => props.draft.rows ?? [])
 const rowNumbers = computed(() => new Map(sourceRows.value.map((row, i) => [row.id, i + 1])))
-const resultCategory = (row: ContractRow) => row.verified ? row.relation : 'unverified'
+const hasReviewTiers = computed(() => sourceRows.value.some((row) => !!row.review_tier))
+
+function isRowActive(row: ContractRow) {
+  if (row.review_tier !== 'reference') return true
+  if (props.draft.can_confirm) {
+    const action = decisions.value[row.id]?.action
+    return restoredIds.value.has(row.id) || action === 'accept' || action === 'edit'
+  }
+  const confirmedAction = row.decision?.action || decisions.value[row.id]?.action
+  return confirmedAction === 'accept' || confirmedAction === 'edit'
+}
+const activeRows = computed(() => sourceRows.value.filter(isRowActive))
+const foldedReferenceRows = computed(() => sourceRows.value.filter((row) => !isRowActive(row)))
+
+const tierFilters = computed(() => [
+  { key: 'all' as const, label: '全部核验项', count: activeRows.value.length },
+  ...activeTierOrder.map((key) => ({
+    key,
+    label: reviewTierLabels[key],
+    count: activeRows.value.filter((row) => row.review_tier === key).length,
+  })),
+])
+
+const resultCategory = (row: ContractRow) => (row.verified ? row.relation : 'unverified')
 const resultFilters = computed(() => {
   const choices = { ...relationLabels, unverified: '待核实' }
-  return Object.entries(choices).map(([key, label]) => ({
-    key, label, count: sourceRows.value.filter(row => resultCategory(row) === key).length,
-  })).filter(item => item.count > 0)
+  return Object.entries(choices)
+    .map(([key, label]) => ({
+      key,
+      label,
+      count: activeRows.value.filter((row) => resultCategory(row) === key).length,
+    }))
+    .filter((item) => item.count > 0)
 })
-const requestedRow = computed(() => /^#\d+$/.test(query.value.trim())
-  ? Number(query.value.trim().slice(1)) : undefined)
+const requestedRow = computed(() =>
+  /^#\d+$/.test(query.value.trim()) ? Number(query.value.trim().slice(1)) : undefined,
+)
 const uncovered = computed(() =>
   (props.draft.unmatched ?? []).flatMap((id) => {
     const p = points.value.get(id)
@@ -46,6 +84,30 @@ const uncovered = computed(() =>
 )
 function linkedPoint(row: ContractRow) {
   return points.value.get(row.target_id ?? '')
+}
+function rowCitations(row: ContractRow): ContractCitation[] {
+  if (row.citations?.length) return row.citations
+  if (row.citation) return [row.citation]
+  return []
+}
+function citationCount(row: ContractRow): number {
+  return Math.max(row.citations?.length ?? 0, row.merged_count ?? 0)
+}
+function isMultiCitation(row: ContractRow): boolean {
+  return citationCount(row) > 1
+}
+function primaryLocator(row: ContractRow): string {
+  return row.citation?.locator_label || row.citations?.[0]?.locator_label || '原文未定位'
+}
+function singleContext(row: ContractRow): string {
+  return row.context || row.citations?.[0]?.context || row.citation?.context || ''
+}
+function verificationIssues(row: ContractRow): string[] {
+  if (row.verified) return []
+  return row.verification_issues?.length ? row.verification_issues : ['引用或关联未通过校验']
+}
+function tierLabel(tier?: ReviewTier): string {
+  return tier ? reviewTierLabels[tier] : ''
 }
 function effectiveRelation(row: ContractRow) {
   const decision = decisions.value[row.id]
@@ -63,7 +125,8 @@ function matches(...values: (string | undefined)[]) {
   return !term || values.some((value) => value?.toLowerCase().includes(term))
 }
 const filteredRows = computed(() =>
-  sourceRows.value.filter((row) => {
+  activeRows.value.filter((row) => {
+    if (tierFilter.value !== 'all' && row.review_tier !== tierFilter.value) return false
     if (category.value !== 'all' && resultCategory(row) !== category.value) return false
     if (requestedRow.value !== undefined) return rowNumbers.value.get(row.id) === requestedRow.value
     const p = points.value.get(row.target_id ?? '')
@@ -72,7 +135,10 @@ const filteredRows = computed(() =>
       row.quote,
       row.standard,
       row.difference,
+      row.tier_reason,
+      tierLabel(row.review_tier),
       row.citation?.locator_label,
+      ...rowCitations(row).flatMap((c) => [c.locator_label, c.quote, c.display_filename]),
       p?.code,
       p?.title,
       p?.standard,
@@ -92,17 +158,22 @@ const pageRows = computed(() =>
 const pageRules = computed(() =>
   filteredRules.value.slice(pageStart.value, pageStart.value + perPage.value),
 )
-const availableCovered = computed(() =>
-  sourceRows.value.some(
-    (r) => r.verified && r.relation === 'covered' && !decisions.value[r.id]?.action,
-  ),
+const filteredCoveredIds = computed(() =>
+  filteredRows.value
+    .filter((r) => r.verified && r.relation === 'covered' && !decisions.value[r.id]?.action)
+    .map((r) => r.id),
 )
-watch([query, category, tab, perPage], () => {
+watch([query, tierFilter, category, tab, perPage], () => {
   page.value = 1
 }, { flush: 'sync' })
-watch([page, query, category, tab, perPage], () => {
+watch([page, query, tierFilter, category, tab, perPage], () => {
   expanded.value = ''
   tableScroll.value?.scrollTo({ top: 0 })
+})
+watch(total, (nextTotal) => {
+  if (page.value > 1 && pageStart.value >= nextTotal) {
+    page.value = Math.max(1, Math.ceil(nextTotal / perPage.value))
+  }
 })
 function toggle(id: string) {
   expanded.value = expanded.value === id ? '' : id
@@ -113,6 +184,25 @@ function changeDecision(row: ContractRow, action: Decision['action']) {
   decision.action = decision.action === action ? '' : action
   if (decision.action === 'edit' || needsNote(row)) expanded.value = row.id
   else if (expanded.value === row.id) expanded.value = ''
+}
+function restoreReference(row: ContractRow) {
+  if (!props.draft.can_confirm) return
+  const next = new Set(restoredIds.value)
+  next.add(row.id)
+  restoredIds.value = next
+  if (tierFilter.value !== 'all') tierFilter.value = 'all'
+  if (category.value !== 'all' && resultCategory(row) !== category.value) {
+    category.value = 'all'
+  }
+}
+function foldReference(id: string) {
+  if (!props.draft.can_confirm) return
+  const decision = decisions.value[id]
+  if (decision) decision.action = ''
+  const next = new Set(restoredIds.value)
+  next.delete(id)
+  restoredIds.value = next
+  if (expanded.value === id) expanded.value = ''
 }
 function toggleTab(next: 'clauses' | 'unmatched') {
   if (next !== tab.value) {
@@ -127,7 +217,7 @@ function toggleTab(next: 'clauses' | 'unmatched') {
     <div class="table-tools">
       <div class="partition" role="group" aria-label="核查范围">
         <button type="button" :aria-pressed="tab === 'clauses'" @click="toggleTab('clauses')">
-          合同条款 <b>{{ sourceRows.length }}</b>
+          合同条款 <b>{{ activeRows.length }}</b>
         </button>
         <button type="button" :aria-pressed="tab === 'unmatched'" @click="toggleTab('unmatched')">
           合同未定位的规则 <b>{{ uncovered.length }}</b>
@@ -138,7 +228,7 @@ function toggleTab(next: 'clauses' | 'unmatched') {
           v-model="query"
           :prefix-icon="Search"
           clearable
-          :placeholder="tab === 'clauses' ? '搜索条款、原文或 #序号' : '搜索规则编号或内容'"
+          :placeholder="tab === 'clauses' ? '搜索条款、层级、原文或 #序号' : '搜索规则编号或内容'"
           aria-label="搜索对照表"
           class="search"
         />
@@ -150,6 +240,20 @@ function toggleTab(next: 'clauses' | 'unmatched') {
             {{ item.label }} <b>{{ item.count }}</b>
           </button>
         </div>
+      </div>
+    </div>
+    <div v-if="tab === 'clauses' && hasReviewTiers" class="tier-bar">
+      <span class="tier-bar-label">验收分层</span>
+      <div class="partition results" role="group" aria-label="按验收决定分层筛选">
+        <button
+          v-for="item in tierFilters"
+          :key="item.key"
+          type="button"
+          :aria-pressed="tierFilter === item.key"
+          @click="tierFilter = item.key"
+        >
+          {{ item.label }} <b>{{ item.count }}</b>
+        </button>
       </div>
     </div>
     <div v-if="tab === 'clauses'" class="table-scroll" ref="tableScroll">
@@ -187,7 +291,12 @@ function toggleTab(next: 'clauses' | 'unmatched') {
                   <span>{{ row.title || '未命名条款' }}</span>
                 </button>
                 <div class="source-copy">
-                  <span class="locator">{{ row.citation?.locator_label || '原文未定位' }}</span>
+                  <div class="locator-line">
+                    <span class="locator">{{ primaryLocator(row) }}</span>
+                    <span v-if="isMultiCitation(row)" class="merged-badge">
+                      合并 {{ citationCount(row) }} 处引文
+                    </span>
+                  </div>
                   <p :class="{ clamp: expanded !== row.id }" class="quote">
                     {{ row.quote || '无可展示引文' }}
                   </p>
@@ -207,21 +316,45 @@ function toggleTab(next: 'clauses' | 'unmatched') {
                 </template>
               </td>
               <td>
-                <span class="relation" :class="row.verified ? row.relation : 'unverified'">
-                  {{ row.verified ? relationLabels[row.relation] : '待核实' }}</span
-                >
-                <small v-if="!row.verified" class="validation">引用或关联未通过校验</small>
+                <div class="result-badges">
+                  <span
+                    v-if="row.review_tier"
+                    class="tier-badge"
+                    :class="row.review_tier"
+                    :title="row.tier_reason || tierLabel(row.review_tier)"
+                  >
+                    {{ tierLabel(row.review_tier) }}
+                  </span>
+                  <span class="relation" :class="row.verified ? row.relation : 'unverified'">
+                    {{ row.verified ? relationLabels[row.relation] : '待核实' }}
+                  </span>
+                </div>
+                <ul v-if="!row.verified" class="validation-list">
+                  <li v-for="(issue, idx) in verificationIssues(row)" :key="idx">{{ issue }}</li>
+                </ul>
               </td>
               <td class="action-cell" @click.stop>
-                <div v-if="draft.can_confirm && decisions[row.id]" class="decision-buttons"
-                  role="group" :aria-label="row.title + '的经理处理'">
-                  <button v-for="action in actionButtons" :key="action.key" type="button"
-                    :class="action.key" :aria-pressed="decisions[row.id].action === action.key"
-                    :disabled="!row.verified && action.key !== 'ignore'"
-                    :title="!row.verified && action.key !== 'ignore' ? '引用或关联未通过校验' :
-                      decisions[row.id].action === action.key ? '再次点击取消选择' : actionLabels[action.key]"
-                    @click="changeDecision(row, action.key)">{{ action.label }}</button>
-                </div>
+                <template v-if="draft.can_confirm && decisions[row.id]">
+                  <div class="decision-buttons" role="group" :aria-label="row.title + '的经理处理'">
+                    <button v-for="action in actionButtons" :key="action.key" type="button"
+                      :class="action.key" :aria-pressed="decisions[row.id].action === action.key"
+                      :disabled="!row.verified && action.key !== 'ignore'"
+                      :title="!row.verified && action.key !== 'ignore'
+                        ? verificationIssues(row).join('；')
+                        : decisions[row.id].action === action.key
+                          ? '再次点击取消选择'
+                          : actionLabels[action.key]"
+                      @click="changeDecision(row, action.key)">{{ action.label }}</button>
+                  </div>
+                  <button
+                    v-if="row.review_tier === 'reference'"
+                    type="button"
+                    class="fold-ref-btn"
+                    @click="foldReference(row.id)"
+                  >
+                    放回仅供参考
+                  </button>
+                </template>
                 <span v-else>{{
                   row.decision?.action ? actionLabels[row.decision.action] : '待处理'
                 }}</span>
@@ -230,11 +363,43 @@ function toggleTab(next: 'clauses' | 'unmatched') {
             <tr v-if="expanded === row.id" class="details-row">
               <td colspan="4">
                 <div class="detail-form">
-                  <details v-if="row.context">
+                  <div v-if="(row.citations?.length ?? 0) > 1" class="citations-block">
+                    <div class="citations-heading">
+                      合并引文明细（{{ row.citations!.length }} 处）
+                    </div>
+                    <div
+                      v-for="(c, idx) in row.citations"
+                      :key="idx"
+                      class="citation-card"
+                    >
+                      <div class="citation-card-head">
+                        <span class="locator">
+                          引文 {{ idx + 1 }} · {{ c.locator_label || '原文未定位' }}
+                        </span>
+                        <span v-if="c.display_filename" class="citation-file">
+                          {{ c.display_filename }}
+                        </span>
+                      </div>
+                      <p class="citation-quote">{{ c.quote }}</p>
+                      <details v-if="c.context">
+                        <summary>查看该处上下文</summary>
+                        <pre>{{ c.context }}</pre>
+                      </details>
+                    </div>
+                  </div>
+                  <details v-else-if="singleContext(row)">
                     <summary>查看原文上下文</summary>
-                    <pre>{{ row.context }}</pre>
+                    <pre>{{ singleContext(row) }}</pre>
                   </details>
                   <dl>
+                    <template v-if="row.tier_reason">
+                      <dt>分层依据</dt>
+                      <dd>{{ row.tier_reason }}</dd>
+                    </template>
+                    <template v-if="!row.verified">
+                      <dt>校验诊断</dt>
+                      <dd>{{ verificationIssues(row).join('；') }}</dd>
+                    </template>
                     <dt>差异说明</dt>
                     <dd>{{ row.difference || '未提供' }}</dd>
                     <dt>拟用标准</dt>
@@ -335,13 +500,52 @@ function toggleTab(next: 'clauses' | 'unmatched') {
       </table>
       </div>
     </template>
+    <details
+      v-if="tab === 'clauses' && foldedReferenceRows.length"
+      class="reference-drawer"
+    >
+      <summary>仅供参考（默认跳过，免逐条确认）{{ foldedReferenceRows.length }} 条</summary>
+      <ul class="reference-list">
+        <li v-for="row in foldedReferenceRows" :key="row.id" class="reference-item">
+          <div class="reference-main">
+            <div class="reference-head">
+              <span class="row-number">#{{ rowNumbers.get(row.id) }}</span>
+              <strong>{{ row.title || '未命名条款' }}</strong>
+              <span class="tier-badge reference">{{ reviewTierLabels.reference }}</span>
+              <span v-if="isMultiCitation(row)" class="merged-badge">
+                合并 {{ citationCount(row) }} 处引文
+              </span>
+            </div>
+            <p v-if="row.tier_reason" class="reference-reason">{{ row.tier_reason }}</p>
+            <div class="reference-quote-box">
+              <span class="locator">{{ primaryLocator(row) }}</span>
+              <p class="reference-quote">
+                {{ row.quote || row.citations?.[0]?.quote || '无可展示引文' }}
+              </p>
+            </div>
+          </div>
+          <div class="reference-actions">
+            <el-button
+              v-if="draft.can_confirm"
+              size="small"
+              @click="restoreReference(row)"
+            >
+              恢复到待核验
+            </el-button>
+            <span v-else class="muted">
+              {{ row.decision?.action ? actionLabels[row.decision.action] : '默认跳过' }}
+            </span>
+          </div>
+        </li>
+      </ul>
+    </details>
     <div class="table-bottom">
       <el-button
         v-if="draft.can_confirm && tab === 'clauses'"
         size="small"
-        :disabled="!availableCovered"
-        @click="emit('acceptCovered')"
-        >采纳已覆盖项</el-button
+        :disabled="!filteredCoveredIds.length"
+        @click="emit('acceptFilteredCovered', filteredCoveredIds)"
+        >采纳当前筛选中的已覆盖项 ({{ filteredCoveredIds.length }})</el-button
       >
       <ListPagination v-model:page="page" v-model:size="perPage" :total="total" />
     </div>
@@ -443,7 +647,7 @@ function toggleTab(next: 'clauses' | 'unmatched') {
   color: var(--text-primary);
 }
 .comparison-table:not(.unmatched-table) { min-width: 790px; }
-.result-col { width: 134px; }
+.result-col { width: 158px; }
 .action-col { width: 178px; }
 .comparison-table thead {
   background: #f4f7fa;
@@ -657,5 +861,199 @@ function toggleTab(next: 'clauses' | 'unmatched') {
 .paging {
   margin-left: auto;
   font-size: 12px;
+}
+.tier-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 14px 10px;
+  border-top: 1px solid #eef1f5;
+  background: #fafbfd;
+}
+.tier-bar-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.locator-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.merged-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.6;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-light);
+  font-variant-numeric: tabular-nums;
+}
+.result-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.tier-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+.tier-badge.mandatory {
+  background: var(--status-mandatory-bg);
+  color: var(--status-mandatory);
+  border: 1px solid var(--status-mandatory-bd);
+}
+.tier-badge.conditional {
+  background: var(--brand-primary-soft);
+  color: var(--brand-primary);
+  border: 1px solid var(--brand-primary-border);
+}
+.tier-badge.review_needed {
+  background: var(--status-missing-bg);
+  color: var(--status-missing);
+  border: 1px solid var(--status-missing-bd);
+}
+.tier-badge.reference {
+  background: var(--status-incomplete-bg);
+  color: var(--status-incomplete);
+  border: 1px solid var(--status-incomplete-bd);
+}
+.validation-list {
+  margin: 5px 0 0;
+  padding-left: 15px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--status-fail);
+}
+.validation-list li + li {
+  margin-top: 2px;
+}
+.fold-ref-btn {
+  display: inline-block;
+  margin-top: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.fold-ref-btn:hover {
+  color: var(--brand-primary);
+}
+.citations-block {
+  margin-bottom: 10px;
+}
+.citations-heading {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+}
+.citation-card {
+  padding: 8px 10px;
+  border: 1px solid #e1e7ef;
+  border-radius: 4px;
+  background: #fff;
+}
+.citation-card + .citation-card {
+  margin-top: 6px;
+}
+.citation-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+.citation-file {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.citation-quote {
+  margin: 0 0 4px;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+}
+.reference-drawer {
+  border-top: 1px solid var(--border-light);
+  background: #fafbfd;
+  font-size: 13px;
+}
+.reference-drawer > summary {
+  padding: 10px 14px;
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text-secondary);
+  user-select: none;
+}
+.reference-drawer > summary:hover {
+  color: var(--brand-primary);
+}
+.reference-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 14px 12px;
+  display: grid;
+  gap: 8px;
+}
+.reference-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-light);
+  border-radius: 4px;
+  background: var(--bg-surface);
+}
+.reference-main {
+  min-width: 0;
+  flex: 1;
+}
+.reference-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  line-height: 1.45;
+}
+.reference-reason {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.reference-quote-box {
+  margin-top: 5px;
+}
+.reference-quote {
+  margin: 2px 0 0;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-line;
+}
+.reference-actions {
+  flex: none;
+  padding-top: 2px;
 }
 </style>

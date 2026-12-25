@@ -52,7 +52,7 @@ function select(item?: ContractPromptTemplate) {
 
 function setLibrary(data: ContractPromptLibrary, id?: string) {
   library.value = data
-  select(data.items.find((t) => t.id === id) ?? data.items[0])
+  select(data.items.find((t) => t.id === id) ?? data.items.find((t) => t.default) ?? data.items[0])
 }
 
 async function canDiscard() {
@@ -175,8 +175,11 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
           <h2>{{ group.label }} <span class="tabular-nums">{{ group.items.length }}</span></h2>
           <button v-for="item in group.items" :key="item.id" type="button" :disabled="disabled"
             :aria-pressed="current?.id === item.id" @click="current?.id !== item.id && switchTemplate(item)">
-            <span>{{ item.name }}</span>
-            <small v-if="item.builtin && item.modified">已修改</small>
+            <span class="item-name">{{ item.name }}</span>
+            <span v-if="item.builtin && (item.default || item.modified)" class="item-badges">
+              <span v-if="item.default" class="default-tag">默认</span>
+              <small v-if="item.modified">已修改</small>
+            </span>
           </button>
           <p v-if="!group.items.length">可新建模板，或将已有模板另存为自建模板。</p>
         </div>
@@ -184,11 +187,15 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
       <article class="surface-card editor">
         <header class="editor-header">
           <h2 class="surface-card-title">{{ current?.builtin ? current.name : current ? '编辑自建模板' : '新建模板' }}</h2>
+          <span v-if="current?.builtin && current.default" class="default-tag">默认模板</span>
           <span v-if="dirty" role="status" class="unsaved">未保存</span>
         </header>
         <p class="scope">
           <strong>{{ shared ? '团队工作区 · 所有成员共享' : '个人工作区 · 仅自己可用' }}</strong>
           保存后用于新任务，已入队任务和历史草稿保留原提示词。
+        </p>
+        <p v-if="current?.builtin && current.default" class="default-note">
+          新建合同规则任务默认选用此模板（精简履约验收，保留人数/岗位/每班人数配置及适用条件，通用保密/管理/付款等参考条款默认折叠免逐条）；可按需微调并随时恢复默认，或另存为自建模板。
         </p>
         <div v-if="!current?.builtin" class="name">
           <label for="template-name">模板名称</label>
@@ -270,6 +277,19 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
   cursor: pointer;
   overflow-wrap: anywhere;
 }
+.item-name { min-width: 0; }
+.item-badges { flex: none; display: inline-flex; align-items: center; gap: 6px; }
+.default-tag {
+  flex: none;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--brand-primary-border);
+  background: var(--brand-primary-soft);
+  color: var(--brand-primary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+}
 .directory small { flex: none; color: var(--brand-primary); }
 .directory button:hover { background: var(--table-row-hover); }
 .directory button[aria-pressed='true'] {
@@ -284,6 +304,16 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
 .unsaved { color: var(--status-missing); font-size: 13px; }
 .scope { margin: 5px 0 12px; font-size: 13px; color: var(--text-muted); }
 .scope strong { color: var(--brand-primary); font-weight: 500; margin-right: 8px; }
+.default-note {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--brand-primary-border);
+  border-radius: var(--radius-sm);
+  background: var(--brand-primary-soft);
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
 .name { margin-bottom: 8px; white-space: nowrap; }
 .name .el-input { flex: 1; }
 .invalid { color: var(--status-fail); }
